@@ -94,8 +94,8 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
 
     xhr.withCredentials = request.withCredentials;
 
-    var requestTimeout = client.requestTimeout;
-    if (requestTimeout != null && requestTimeout > Duration.zero) {
+    var requestTimeout = client.effectiveRequestTimeout;
+    if (requestTimeout != null) {
       xhr.timeout = requestTimeout.inMilliseconds;
     }
 

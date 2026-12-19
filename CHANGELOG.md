@@ -14,6 +14,9 @@
   that times out completes with an error response of status `0`, with an
   `HttpError` whose `isTimeout` is `true`. Handled as a network error (the
   browser client retries a safe method). Kept by `withBaseURL`.
+  - `HttpClient.defaultRequestTimeout` (static): for the clients without a
+    `requestTimeout` (`Duration.zero`: no limit). `effectiveRequestTimeout`:
+    the one applied.
   - Browser: `XMLHttpRequest.timeout`.
   - VM: the connection timeout and a timeout of the response.
 - `HttpClientRequester.abortPendingRequests`: aborts the requests in flight

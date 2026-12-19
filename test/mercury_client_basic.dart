@@ -1291,6 +1291,31 @@ void doBasicTests(TestServerChannel testServerChannel) {
       );
     });
 
+    test('defaultRequestTimeout', () async {
+      HttpClient.defaultRequestTimeout = Duration(milliseconds: 200);
+      try {
+        var client = newClient();
+        expect(
+          client.effectiveRequestTimeout,
+          equals(Duration(milliseconds: 200)),
+        );
+
+        var response = await client.post('slow', parameters: {'ms': '3000'});
+        expect(response.status, equals(0));
+        expect((response.error as HttpError).isTimeout, isTrue);
+
+        // `Duration.zero`: no limit, even with a default.
+        client.requestTimeout = Duration.zero;
+        expect(client.effectiveRequestTimeout, isNull);
+        var response2 = await client.post('slow', parameters: {'ms': '400'});
+        expect(response2.status, equals(200));
+      } finally {
+        HttpClient.defaultRequestTimeout = null;
+      }
+
+      expect(newClient().effectiveRequestTimeout, isNull);
+    });
+
     test('requestTimeout: a timed out GET is retried', () async {
       var client = newClient()..requestTimeout = Duration(milliseconds: 100);
 

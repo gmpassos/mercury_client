@@ -61,10 +61,7 @@ class HttpClientRequesterIO extends HttpClientRequester {
       this.log('REQUEST: $request > URI: $uri');
     }
 
-    var requestTimeout = client.requestTimeout;
-    if (requestTimeout != null && requestTimeout <= Duration.zero) {
-      requestTimeout = null;
-    }
+    var requestTimeout = client.effectiveRequestTimeout;
 
     // Also bounds the connection (otherwise the OS's connect timeout): set
     // per request, since this requester can be shared by clients (see

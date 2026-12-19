@@ -2679,13 +2679,30 @@ class HttpClient {
   String? userAgent;
 
   /// The maximum time of a request (each attempt, when retried). `null`
-  /// (the default): no limit.
+  /// (the default): the [defaultRequestTimeout]. [Duration.zero]: no limit,
+  /// even with a [defaultRequestTimeout].
   ///
   /// A request that times out completes with an error [HttpResponse] of
   /// status `0`, whose [HttpResponse.error] is an [HttpError] with
   /// [HttpError.isTimeout]. It's handled as any other network error (the
   /// browser client retries a safe method).
+  ///
+  /// See [effectiveRequestTimeout].
   Duration? requestTimeout;
+
+  /// The [requestTimeout] of the clients without one. `null` (the default):
+  /// no limit.
+  ///
+  /// Useful to limit the requests of clients created elsewhere, e.g. by a
+  /// test runner, so a request that hangs fails instead.
+  static Duration? defaultRequestTimeout;
+
+  /// The request timeout applied: [requestTimeout], or the
+  /// [defaultRequestTimeout]. `null` if there's no limit.
+  Duration? get effectiveRequestTimeout {
+    var timeout = requestTimeout ?? defaultRequestTimeout;
+    return timeout != null && timeout > Duration.zero ? timeout : null;
+  }
 
   //////////////
   // Pending requests tracking.
