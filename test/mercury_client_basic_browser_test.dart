@@ -240,6 +240,52 @@ void main() {
     });
 
     test(
+      'abort: a request whose provider is resolving a new credential',
+      () async {
+        await testServerChannel.waitOpen();
+
+        // Completes when the provider is asked again (after the `401`):
+        var resolvingAgain = Completer<void>();
+
+        var client =
+            HttpClient('http://localhost:${testServerChannel.serverPort}/tests')
+              ..authorization = Authorization.fromProvider((client, lastError) {
+                // For the request: at once.
+                if (lastError == null) {
+                  return Future.value(BearerCredential('token-1'));
+                }
+                // For its retry (the `401`): never resolved (e.g. a login
+                // dialog left open).
+                resolvingAgain.complete();
+                return Completer<Credential?>().future;
+              });
+
+        var request = client.get('foo/401');
+
+        await resolvingAgain.future;
+        expect(HttpClient.pendingRequests, equals(1));
+
+        var init = DateTime.now();
+        expect(client.clientRequester.abortPendingRequests(), equals(1));
+
+        // Completed as aborted at once, not waiting for the provider:
+        var response = await request.timeout(Duration(seconds: 2));
+        var elapsed = DateTime.now().difference(init);
+
+        expect(response.status, equals(0));
+        expect(response.error, isA<HttpError>());
+        expect((response.error as HttpError).isTimeout, isFalse);
+        expect(elapsed.inMilliseconds, lessThan(1000));
+        expect(HttpClient.pendingRequests, equals(0));
+        expect(
+          await HttpClient.whenIdle(timeout: Duration(milliseconds: 500)),
+          isTrue,
+        );
+        expect(client.clientRequester.abortPendingRequests(), equals(0));
+      },
+    );
+
+    test(
       'requestTimeout with an authorization provider: a POST not resent',
       () async {
         await testServerChannel.waitOpen();

@@ -23,11 +23,14 @@
     `SocketException`) and a timeout of the response. A timed out request
     is stopped (its connection closed, also while its body is arriving): no
     `progressListener` call, `responseProcessor` or token of
-    `autoChangeAuthorizationToBearerToken` after the timeout.
+    `autoChangeAuthorizationToBearerToken` after the timeout. Clients with
+    different timeouts sharing a requester (`withBaseURL`) keep their own
+    connection timeout (a `dart:io` client per timeout).
 - `HttpClientRequester.abortPendingRequests`: aborts the requests in flight
   or waiting to be retried (browser: `XMLHttpRequest.abort`; a status `0`
-  error response, not retried). The other requesters don't abort (return
-  `0`).
+  error response, not retried), also one whose authorization provider is
+  still resolving a new credential (not waiting for it). The other
+  requesters don't abort (return `0`).
 - Fixes:
   - Browser: an aborted or timed out request never completed (only the
     `load` and `error` events were listened). Its `Future` now completes, at

@@ -1423,7 +1423,74 @@ void doBasicTests(TestServerChannel testServerChannel) {
       // A browser can't tell a timeout of the connection from the request's.
       testOn: 'vm',
     );
+
+    test(
+      'requestTimeout: concurrent clients sharing a requester keep their own '
+      'connection timeout',
+      () async {
+        // Not routable: each connection lasts until its connection timeout
+        // (the `requestTimeout` + a margin) or its request's timeout.
+        var clientLong = HttpClient('http://10.255.255.1:9/')
+          ..requestTimeout = Duration(milliseconds: 2500);
+        // Shares `clientLong`'s requester (a different base URL: the same
+        // would return `clientLong` itself).
+        var clientShort = clientLong.withBaseURL('http://10.255.255.1:9/b/')
+          ..requestTimeout = Duration(milliseconds: 200);
+        expect(
+          identical(clientShort.clientRequester, clientLong.clientRequester),
+          isTrue,
+        );
+
+        var init = DateTime.now();
+
+        // Both connecting at once: had `clientShort`'s connection timeout
+        // (~1.2 s) been applied to `clientLong`'s connection too, it would
+        // fail with a connection error before its own 2.5 s timeout.
+        var responseLongFuture = _postToNonRoutable(clientLong, init);
+        var responseShortFuture = _postToNonRoutable(clientShort, init);
+
+        var (responseShort, elapsedShort) = await responseShortFuture;
+        var (responseLong, elapsedLong) = await responseLongFuture;
+
+        if (responseShort == null || responseLong == null) {
+          markTestSkipped('10.255.255.1 refused at once');
+          return;
+        }
+
+        expect(responseShort.status, equals(0));
+        expect((responseShort.error as HttpError).isTimeout, isTrue);
+        expect(elapsedShort.inMilliseconds, lessThan(1000));
+
+        // Its own timeout response, not an earlier connection error.
+        expect(responseLong.status, equals(0));
+        expect((responseLong.error as HttpError).isTimeout, isTrue);
+        expect(elapsedLong.inMilliseconds, greaterThanOrEqualTo(2400));
+
+        expect(HttpClient.pendingRequests, equals(0));
+      },
+      // A browser can't tell a timeout of the connection from the request's.
+      testOn: 'vm',
+    );
   });
+}
+
+/// A `POST` by [client] to a non-routable address, for the connection
+/// timeout tests: its response (`null` if refused at once: no timeout to
+/// test there) and the time elapsed since [init].
+Future<(HttpResponse?, Duration)> _postToNonRoutable(
+  HttpClient client,
+  DateTime init,
+) async {
+  try {
+    var response = await client.post('foo', body: 'x');
+    return (response, DateTime.now().difference(init));
+  } catch (e) {
+    var elapsed = DateTime.now().difference(init);
+    // A network refusing it at once (no route).
+    if (elapsed.inMilliseconds < 200) return (null, elapsed);
+    // Any other error (e.g. the connection timing out) fails the test.
+    rethrow;
+  }
 }
 
 /// Throws in [filterRequest] ([throwOnRequest]) or in [filterResponse].

@@ -562,10 +562,18 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
       // Already resolved again by another rejected request: retried with it,
       // without resolving it again (that could discard a valid credential, or
       // invalidate it with a provider rotating its tokens).
+      //
+      // The provider (maybe asking the user, or never completing) is raced
+      // against an abort ([abortPendingRequests]): an aborted request is
+      // completed at once, without waiting for it. Its late result (or
+      // error, ignored by `Future.any`) is then discarded.
       var current = authorization.tryResolvedCredential;
       var credential = current != null && !_isSentCredential(request, current)
           ? current
-          : await authorization.resolveCredential(client, httpError);
+          : await Future.any<Credential?>([
+              authorization.resolveCredential(client, httpError),
+              retry.whenAborted.then((_) => null),
+            ]);
 
       // Aborted while the credential was resolved: completed as aborted
       // (by `_completeOnError`).

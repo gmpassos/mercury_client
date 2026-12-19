@@ -9,15 +9,46 @@ import 'http_client.dart';
 
 /// HttpClientRequester implementation for VM [dart:io].
 class HttpClientRequesterIO extends HttpClientRequester {
-  late final io.HttpClient _ioClient;
+  /// The `dart:io` clients, keyed by their `connectionTimeout` (`null`: no
+  /// limit), created on demand by [_ioClientFor].
+  ///
+  /// One per connection timeout, instead of setting a shared client's
+  /// `connectionTimeout` per request: `dart:io` reads it later (when it
+  /// connects, and on each redirect), so concurrent requests of clients with
+  /// different timeouts sharing this requester (see `HttpClient.withBaseURL`)
+  /// would get each other's. Few in practice: one per distinct
+  /// [HttpClient.requestTimeout] in use.
+  final Map<Duration?, io.HttpClient> _ioClientsByConnectionTimeoutCache = {};
+
+  /// The user agent of every client of [_ioClientsByConnectionTimeoutCache]
+  /// (see [_setupMercuryUserAgent]), also set on those created later.
+  late String _userAgent;
 
   late final String _initialUserAgent;
 
   HttpClientRequesterIO() {
-    _ioClient = io.HttpClient();
-    _initialUserAgent = _ioClient.userAgent?.trim() ?? '';
+    var ioClient = _ioClientFor(null);
+    _initialUserAgent = ioClient.userAgent?.trim() ?? '';
     _setupMercuryUserAgent();
   }
+
+  /// The `dart:io` client whose connection attempts are bounded by
+  /// [connectionTimeout] (`null`: no limit), created (with the current
+  /// [_userAgent]) on the first use of that timeout.
+  io.HttpClient _ioClientFor(Duration? connectionTimeout) =>
+      _ioClientsByConnectionTimeoutCache.putIfAbsent(connectionTimeout, () {
+        var ioClient = io.HttpClient()..connectionTimeout = connectionTimeout;
+        // Not yet initialized for the first client (the constructor's).
+        if (_ioClientsByConnectionTimeoutCache.isNotEmpty) {
+          ioClient.userAgent = _userAgent;
+        }
+        // After `close`, as the other clients: its requests fail (as a
+        // single shared client's would), and nothing is left open.
+        if (_closed) {
+          ioClient.close();
+        }
+        return ioClient;
+      });
 
   @override
   bool setupUserAgent(String? userAgent) {
@@ -32,20 +63,30 @@ class HttpClientRequesterIO extends HttpClientRequester {
   void stderr(Object? o) => io.stderr.writeln(o);
 
   void _setupMercuryUserAgent([String? userAgent]) {
-    if (userAgent != null) {
-      _ioClient.userAgent = userAgent;
-    } else {
+    if (userAgent == null) {
       var dartAgent = _initialUserAgent;
       var mercuryAgent = 'mercury_client';
-      _ioClient.userAgent = dartAgent.isNotEmpty
+      userAgent = dartAgent.isNotEmpty
           ? '$dartAgent ($mercuryAgent)'
           : mercuryAgent;
     }
+
+    _userAgent = userAgent;
+    for (var ioClient in _ioClientsByConnectionTimeoutCache.values) {
+      ioClient.userAgent = userAgent;
+    }
   }
+
+  /// Set by [close]: clients created afterwards by [_ioClientFor] are closed
+  /// too.
+  bool _closed = false;
 
   @override
   void close() {
-    _ioClient.close();
+    _closed = true;
+    for (var ioClient in _ioClientsByConnectionTimeoutCache.values) {
+      ioClient.close();
+    }
   }
 
   @override
@@ -67,20 +108,22 @@ class HttpClientRequesterIO extends HttpClientRequester {
     // the `timeout` below can't be cancelled (no request opened yet), and
     // without it would last until the OS's connect timeout. Set per request,
     // since this requester can be shared by clients (see
-    // `HttpClient.withBaseURL`).
+    // `HttpClient.withBaseURL`), by a `dart:io` client of its own (see
+    // [_ioClientsByConnectionTimeoutCache]).
     //
     // Longer than the `timeout` below, so the two never race: an equal one
     // could expire first (its timer may start first), and `dart:io` throws a
     // `SocketException` ("HTTP connection timed out") instead of the
     // timeout response.
-    _ioClient.connectionTimeout = requestTimeout != null
-        ? requestTimeout + _connectionTimeoutMargin
-        : null;
+    var ioClient = _ioClientFor(
+      requestTimeout != null ? requestTimeout + _connectionTimeoutMargin : null,
+    );
 
     var attempt = _IORequestAttempt();
 
     if (requestTimeout == null) {
       return _doHttpRequestImpl(
+        ioClient,
         client,
         request,
         uri,
@@ -92,6 +135,7 @@ class HttpClientRequesterIO extends HttpClientRequester {
 
     try {
       return await _doHttpRequestImpl(
+        ioClient,
         client,
         request,
         uri,
@@ -150,11 +194,12 @@ class HttpClientRequesterIO extends HttpClientRequester {
     );
   }
 
-  /// Sends [request] and reads its response, for [doHttpRequest] (which
-  /// bounds it with the [HttpClient.requestTimeout]). The [attempt] gets the
-  /// request and the reading of the response body, to stop them on a
-  /// timeout.
+  /// Sends [request] with [ioClient] and reads its response, for
+  /// [doHttpRequest] (which bounds it with the [HttpClient.requestTimeout]).
+  /// The [attempt] gets the request and the reading of the response body, to
+  /// stop them on a timeout.
   Future<HttpResponse> _doHttpRequestImpl(
+    io.HttpClient ioClient,
     HttpClient client,
     HttpRequest request,
     Uri uri,
@@ -162,7 +207,7 @@ class HttpClientRequesterIO extends HttpClientRequester {
     bool log,
     _IORequestAttempt attempt,
   ) async {
-    var req = await _request(client, request, uri);
+    var req = await _request(ioClient, client, request, uri);
     attempt.request = req;
     // Timed out while connecting: the request opened late is not sent.
     if (attempt.isAborted) {
@@ -398,6 +443,7 @@ class HttpClientRequesterIO extends HttpClientRequester {
   ////////////////////////////////
 
   Future<io.HttpClientRequest> _request(
+    io.HttpClient ioClient,
     HttpClient client,
     HttpRequest request,
     Uri uri,
@@ -406,19 +452,19 @@ class HttpClientRequesterIO extends HttpClientRequester {
 
     switch (method) {
       case HttpMethod.GET:
-        return _requestGET(_ioClient, client, request, uri);
+        return _requestGET(ioClient, client, request, uri);
       case HttpMethod.POST:
-        return _requestPOST(_ioClient, client, request, uri);
+        return _requestPOST(ioClient, client, request, uri);
       case HttpMethod.PUT:
-        return _requestPUT(_ioClient, client, request, uri);
+        return _requestPUT(ioClient, client, request, uri);
       case HttpMethod.PATCH:
-        return _requestPATCH(_ioClient, client, request, uri);
+        return _requestPATCH(ioClient, client, request, uri);
       case HttpMethod.DELETE:
-        return _requestDELETE(_ioClient, client, request, uri);
+        return _requestDELETE(ioClient, client, request, uri);
       case HttpMethod.HEAD:
-        return _requestHEAD(_ioClient, client, request, uri);
+        return _requestHEAD(ioClient, client, request, uri);
       case HttpMethod.OPTIONS:
-        return _requestOPTIONS(_ioClient, client, request, uri);
+        return _requestOPTIONS(ioClient, client, request, uri);
     }
   }
 
