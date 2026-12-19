@@ -63,12 +63,19 @@ class HttpClientRequesterIO extends HttpClientRequester {
 
     var requestTimeout = client.effectiveRequestTimeout;
 
-    // Also bounds the connection (otherwise the OS's connect timeout, and a
-    // connection attempt left running after the timeout): set per request,
+    // Also bounds the connection: a connection attempt still running after
+    // the `timeout` below can't be cancelled (no request opened yet), and
+    // without it would last until the OS's connect timeout. Set per request,
     // since this requester can be shared by clients (see
-    // `HttpClient.withBaseURL`). It races the `timeout` below: a connect
-    // timing out first throws a `SocketException`, converted below.
-    _ioClient.connectionTimeout = requestTimeout;
+    // `HttpClient.withBaseURL`).
+    //
+    // Longer than the `timeout` below, so the two never race: an equal one
+    // could expire first (its timer may start first), and `dart:io` throws a
+    // `SocketException` ("HTTP connection timed out") instead of the
+    // timeout response.
+    _ioClient.connectionTimeout = requestTimeout != null
+        ? requestTimeout + _connectionTimeoutMargin
+        : null;
 
     var attempt = _IORequestAttempt();
 
@@ -103,33 +110,13 @@ class HttpClientRequesterIO extends HttpClientRequester {
         timeoutError,
         log,
       );
-    } on io.SocketException catch (error) {
-      // The `connectionTimeout` (the same duration) fired before the
-      // `timeout` above: the same timeout, not a connection error.
-      if (attempt.isConnecting && _isConnectionTimeout(error)) {
-        var timeoutError = TimeoutException(
-          'Connection timeout: ${error.message}',
-          requestTimeout,
-        );
-        attempt.abort(timeoutError);
-        return _timeoutResponse(
-          client,
-          request,
-          requestTimeout,
-          timeoutError,
-          log,
-        );
-      }
-      rethrow;
     }
   }
 
-  /// Whether [error] is the one thrown by `dart:io`'s [io.HttpClient] when
-  /// its `connectionTimeout` expires (a `SocketException` with no OS error,
-  /// unlike a refused or unreachable connection).
-  static bool _isConnectionTimeout(io.SocketException error) =>
-      error.osError == null &&
-      error.message.startsWith('HTTP connection timed out');
+  /// How much the `connectionTimeout` exceeds the [HttpClient.requestTimeout]
+  /// (see [doHttpRequest]): enough for the request's timer, started a moment
+  /// after the connection's, to always expire first.
+  static const _connectionTimeoutMargin = Duration(seconds: 1);
 
   /// The response of a request that timed out ([HttpClient.requestTimeout]),
   /// as in the browser: an error response of status `0`, with an
@@ -165,7 +152,8 @@ class HttpClientRequesterIO extends HttpClientRequester {
 
   /// Sends [request] and reads its response, for [doHttpRequest] (which
   /// bounds it with the [HttpClient.requestTimeout]). The [attempt] gets the
-  /// request and the response, to stop them on a timeout.
+  /// request and the reading of the response body, to stop them on a
+  /// timeout.
   Future<HttpResponse> _doHttpRequestImpl(
     HttpClient client,
     HttpRequest request,
@@ -183,7 +171,6 @@ class HttpClientRequesterIO extends HttpClientRequester {
     }
 
     var response = await req.close();
-    attempt.setResponse(response);
 
     return _processResponse(
       client,
@@ -566,11 +553,12 @@ class _IORequestAttempt {
   /// The request opened (`null` while connecting).
   io.HttpClientRequest? request;
 
-  /// The response received (`null` until its headers are received).
-  io.HttpClientResponse? _response;
-
-  /// The subscription reading the [_response] body ([readBody]), to cancel
-  /// it on [abort]: that closes its connection.
+  /// The subscription reading the response body ([readBody]), to cancel it
+  /// on [abort]: that closes its connection.
+  ///
+  /// Set as soon as the response headers are received: the response's
+  /// processing reaches [readBody] synchronously (in the same microtask), so
+  /// a timeout (a timer) can't fire between them.
   StreamSubscription<List<int>>? _bodySubscription;
 
   /// Completes when the body read by [readBody] is done, with an error on
@@ -582,25 +570,12 @@ class _IORequestAttempt {
 
   bool get isAborted => abortError != null;
 
-  /// Still connecting: no [request] opened yet.
-  bool get isConnecting => request == null;
-
-  void setResponse(io.HttpClientResponse response) {
-    _response = response;
-    // Aborted while the response headers were received: closes its
-    // connection (a body never read would keep it open).
-    if (isAborted) _discardBody(response);
-  }
-
   /// Reads the [response] body, calling [onChunk] for each chunk. Stopped
   /// (completes with the [abortError]) on [abort].
   Future<void> readBody(
     io.HttpClientResponse response,
     void Function(List<int> chunk) onChunk,
   ) {
-    var abortError = this.abortError;
-    if (abortError != null) return Future.error(abortError);
-
     var completer = _bodyCompleter = Completer<void>();
 
     late final StreamSubscription<List<int>> subscription;
@@ -632,19 +607,13 @@ class _IORequestAttempt {
     return completer.future;
   }
 
-  /// Stops this attempt: aborts the [request] not answered yet, or closes
-  /// the connection of the [_response] (cancelling the reading of its body).
+  /// Stops this attempt: closes the connection of a response whose body is
+  /// arriving (cancelling the reading of its body), or aborts the [request]
+  /// not answered yet. (Still connecting: the request opened later is
+  /// aborted by `_doHttpRequestImpl`.)
   void abort(Object error) {
     if (isAborted) return;
     abortError = error;
-
-    var response = _response;
-    if (response == null) {
-      // (Still connecting: the request opened later is aborted by
-      // `_doHttpRequestImpl`.)
-      request?.abort(error);
-      return;
-    }
 
     var bodySubscription = _bodySubscription;
     if (bodySubscription != null) {
@@ -655,17 +624,7 @@ class _IORequestAttempt {
         bodyCompleter.completeError(error);
       }
     } else {
-      _discardBody(response);
-    }
-  }
-
-  /// Closes the connection of a [response] whose body is not read: a
-  /// cancelled subscription (a body not fully read) destroys it.
-  static void _discardBody(io.HttpClientResponse response) {
-    try {
-      response.listen(null).cancel();
-    } catch (_) {
-      // Already listened: nothing to discard.
+      request?.abort(error);
     }
   }
 }

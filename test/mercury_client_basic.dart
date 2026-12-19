@@ -1317,7 +1317,10 @@ void doBasicTests(TestServerChannel testServerChannel) {
     });
 
     test('requestTimeout: a timed out GET is retried', () async {
-      var client = newClient()..requestTimeout = Duration(milliseconds: 100);
+      var client = newClient()
+        ..requestTimeout = Duration(milliseconds: 100)
+        // Also the timeout logged:
+        ..logRequests = true;
 
       var response = await client.get('slow', parameters: {'ms': '3000'});
       expect(response.status, equals(0));
@@ -1363,6 +1366,25 @@ void doBasicTests(TestServerChannel testServerChannel) {
         expect(responsesProcessed, equals(0));
         expect(client.authorization, isNull);
       },
+    );
+
+    test(
+      'a malformed text body: the request fails (not an uncaught error)',
+      () async {
+        var client = newClient();
+
+        // Bytes `0..255` as UTF-8 text: malformed (e.g. a lone `0x80`).
+        await expectLater(
+          client.get(
+            'bytes',
+            parameters: {'size': '256', 'type': 'text/plain; charset=utf-8'},
+          ),
+          throwsA(isA<FormatException>()),
+        );
+        expect(HttpClient.pendingRequests, equals(0));
+      },
+      // A browser decodes a text body itself.
+      testOn: 'vm',
     );
 
     test(
