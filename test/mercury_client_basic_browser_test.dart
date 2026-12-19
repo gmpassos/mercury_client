@@ -189,6 +189,32 @@ void main() {
       expect(post.status, equals(200));
     });
 
+    test('abort: completes the request, not retried', () async {
+      await testServerChannel.waitOpen();
+
+      var client = HttpClient(
+        'http://localhost:${testServerChannel.serverPort}/tests',
+      );
+
+      var init = DateTime.now();
+      var request = client.get('slow', parameters: {'ms': '3000'});
+
+      // Sent after the (synchronous) start of the request:
+      await Future.delayed(Duration(milliseconds: 100));
+      expect(client.clientRequester.abortPendingRequests(), equals(1));
+
+      var response = await request;
+      var elapsed = DateTime.now().difference(init);
+
+      expect(response.status, equals(0));
+      expect(response.error, isA<HttpError>());
+      expect((response.error as HttpError).isTimeout, isFalse);
+      // A GET with a status `0`, but aborted: not retried (no 200 ms delay).
+      expect(elapsed.inMilliseconds, lessThan(1000));
+      expect(HttpClient.pendingRequests, equals(0));
+      expect(client.clientRequester.abortPendingRequests(), equals(0));
+    });
+
     test('network error (0): only safe methods are retried', () async {
       // Port 1: refused by the browser (an unsafe port), a status `0`.
       var client = HttpClient('http://localhost:1/');

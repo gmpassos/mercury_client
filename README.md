@@ -98,6 +98,31 @@ main() async {
 }
 ```
 
+### Pending requests and timeouts
+
+`HttpClient.pendingRequests` counts the requests of all the clients not
+completed yet (from the call until the returned `Future` completes, including
+an asynchronous authorization, retries and the interceptor).
+`HttpClient.whenIdle` waits until nothing is pending for a quiet period,
+useful for UI tests that wait for the API calls triggered by an action:
+
+```dart
+// Completes after 50ms with no request pending, or `false` after 10s:
+var idle = await HttpClient.whenIdle(
+  quiet: Duration(milliseconds: 50),
+  timeout: Duration(seconds: 10),
+);
+```
+
+`HttpClient.requestTimeout` limits each request attempt (no limit by default).
+A request that times out completes with an error response of status `0`
+(`(response.error as HttpError).isTimeout`):
+
+```dart
+var client = HttpClient('https://api.example.com/')
+  ..requestTimeout = Duration(seconds: 30);
+```
+
 ## Mercury (mythology)
 
 Mercury is known to the Romans as Mercurius.

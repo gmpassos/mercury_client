@@ -34,7 +34,11 @@ class TestServer {
 
   void _processRequests() async {
     await for (io.HttpRequest request in server!) {
-      if (request.method == 'OPTION') {
+      if (request.uri.path.endsWith('/slow') && request.method != 'OPTIONS') {
+        // Not awaited: the requests are answered one at a time, and a slow
+        // one would delay the others (e.g. the ones of a timeout test).
+        _processTestRequestSlow(request);
+      } else if (request.method == 'OPTION') {
         await _processOptionRequest(request);
       } else {
         await _processTestRequest(request);
@@ -188,6 +192,20 @@ class TestServer {
     request.response.contentLength = bytes.length;
     request.response.add(bytes);
     await request.response.close();
+  }
+
+  /// Answers OK after `?ms=n` milliseconds (default `1000`). A response
+  /// not wanted anymore (the client timed out) may fail to be written.
+  Future _processTestRequestSlow(io.HttpRequest request) async {
+    var ms = int.tryParse(request.uri.queryParameters['ms'] ?? '') ?? 1000;
+    await Future.delayed(Duration(milliseconds: ms));
+    try {
+      request.response.statusCode = 200;
+      _setResponseCORS(request);
+      request.response.headers.contentType = io.ContentType.text;
+      request.response.write('slow: $ms');
+      await request.response.close();
+    } catch (_) {}
   }
 
   /// Answers with a token in the header `X-Access-Token`.

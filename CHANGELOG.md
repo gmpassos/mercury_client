@@ -1,3 +1,31 @@
+## 2.5.0
+
+- `HttpClient`: pending requests tracking.
+  - `HttpClient.pendingRequests` (all the clients) and `pendingRequestsCount`
+    (an instance): a request is pending from the call until its `Future`
+    completes (an asynchronous authorization, the retries and the
+    interceptor included; an error thrown, also by an interceptor, never
+    leaves it counted). Requests made calling the `clientRequester` directly
+    are not counted.
+  - `HttpClient.onPendingRequestsChanged`: a `Stream` of the count.
+  - `HttpClient.whenIdle({quiet, timeout})`: completes once no request is
+    pending for `quiet` (`false` if `timeout` passes first).
+- `HttpClient.requestTimeout` (default `null`: no limit): a request attempt
+  that times out completes with an error response of status `0`, with an
+  `HttpError` whose `isTimeout` is `true`. Handled as a network error (the
+  browser client retries a safe method). Kept by `withBaseURL`.
+  - Browser: `XMLHttpRequest.timeout`.
+  - VM: the connection timeout and a timeout of the response.
+- `HttpClientRequester.abortPendingRequests`: aborts the requests in flight
+  (browser: `XMLHttpRequest.abort`; a status `0` error response, not
+  retried). The other requesters don't abort (return `0`).
+- Fixes:
+  - Browser: an aborted or timed out request never completed (only the
+    `load` and `error` events were listened). Its `Future` now completes, at
+    most once.
+- Tests:
+  - Test server: a `slow` route (`?ms=n`), answered concurrently.
+
 ## 2.4.1
 
 - SDK: `^3.13.0`.

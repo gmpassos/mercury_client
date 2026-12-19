@@ -61,7 +61,72 @@ class HttpClientRequesterIO extends HttpClientRequester {
       this.log('REQUEST: $request > URI: $uri');
     }
 
+    var requestTimeout = client.requestTimeout;
+    if (requestTimeout != null && requestTimeout <= Duration.zero) {
+      requestTimeout = null;
+    }
+
+    // Also bounds the connection (otherwise the OS's connect timeout): set
+    // per request, since this requester can be shared by clients (see
+    // `HttpClient.withBaseURL`).
+    _ioClient.connectionTimeout = requestTimeout;
+
+    if (requestTimeout == null) {
+      return _doHttpRequestImpl(client, request, uri, progressListener, log);
+    }
+
+    // The request being sent, to abort it on a timeout.
+    io.HttpClientRequest? sentRequest;
+
+    try {
+      return await _doHttpRequestImpl(
+        client,
+        request,
+        uri,
+        progressListener,
+        log,
+        onRequestOpen: (req) => sentRequest = req,
+      ).timeout(requestTimeout);
+    } on TimeoutException catch (timeoutError) {
+      sentRequest?.abort(timeoutError);
+
+      if (log) {
+        logError('REQUEST: $request > timeout: $requestTimeout', timeoutError);
+      }
+
+      // As in the browser: an error response of status `0`.
+      var message = '$timeoutError';
+      return HttpResponse(
+        request.method,
+        request.url,
+        request.requestURL,
+        0,
+        HttpBody.from(message),
+        error: HttpError(
+          request.url,
+          request.requestURL,
+          0,
+          message,
+          timeoutError,
+        ),
+        jsonDecoder: client.jsonDecoder,
+      );
+    }
+  }
+
+  /// Sends [request] and reads its response, for [doHttpRequest] (which
+  /// bounds it with the [HttpClient.requestTimeout]). [onRequestOpen] gets
+  /// the request opened, before it's sent.
+  Future<HttpResponse> _doHttpRequestImpl(
+    HttpClient client,
+    HttpRequest request,
+    Uri uri,
+    ProgressListener? progressListener,
+    bool log, {
+    void Function(io.HttpClientRequest req)? onRequestOpen,
+  }) async {
     var req = await _request(client, request, uri);
+    onRequestOpen?.call(req);
     var response = await req.close();
 
     return _processResponse(

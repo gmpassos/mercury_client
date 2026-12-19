@@ -50,6 +50,23 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
   @override
   void stderr(Object? o) => web.console.error(o?.jsify());
 
+  /// The `XMLHttpRequest`s sent and not settled yet (no `load`, `error`,
+  /// `abort` or `timeout` event). Used by [abortPendingRequests].
+  final Set<web.XMLHttpRequest> _inFlightXhrs = {};
+
+  /// Aborts the requests of this requester in flight (`XMLHttpRequest.abort`).
+  /// Each completes with an error response of status `0`, not retried.
+  ///
+  /// Returns the number of requests aborted.
+  @override
+  int abortPendingRequests() {
+    var xhrs = _inFlightXhrs.toList();
+    for (var xhr in xhrs) {
+      xhr.abort();
+    }
+    return xhrs.length;
+  }
+
   @override
   Future<HttpResponse> doHttpRequest(
     HttpClient client,
@@ -76,6 +93,24 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     xhr.open(methodName, url, true);
 
     xhr.withCredentials = request.withCredentials;
+
+    var requestTimeout = client.requestTimeout;
+    if (requestTimeout != null && requestTimeout > Duration.zero) {
+      xhr.timeout = requestTimeout.inMilliseconds;
+    }
+
+    _inFlightXhrs.add(xhr);
+
+    // Only one of `load`, `error`, `abort` or `timeout` should fire, but the
+    // [completer] must complete only once (a second completion throws inside
+    // an event listener, and the request would look pending forever).
+    var settled = false;
+    bool settle() {
+      if (settled) return false;
+      settled = true;
+      _inFlightXhrs.remove(xhr);
+      return true;
+    }
 
     if (request.responseType != null) {
       xhr.responseType = request.responseType!;
@@ -128,6 +163,8 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     }
 
     xhr.onLoad.listen((e) {
+      if (!settle()) return;
+
       if (progressListener != null) {
         try {
           progressListener(
@@ -187,6 +224,8 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     });
 
     xhr.onError.listen((e) {
+      if (!settle()) return;
+
       if (log) {
         logError('REQUEST: $request > status: ${xhr.status}', e);
       }
@@ -200,6 +239,56 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
         xhr.status,
         errorResponse?.asString,
         e,
+      );
+    });
+
+    // Without these listeners an aborted (`xhr.abort()`, a page unload) or
+    // timed out ([HttpClient.requestTimeout]) request never completed: only
+    // `load` or `error` were listened, and neither fires for them.
+
+    web.EventStreamProviders.timeoutEvent.forTarget(xhr).listen((e) {
+      if (!settle()) return;
+
+      var timeoutError = TimeoutException(
+        'Request timeout: $request',
+        requestTimeout,
+      );
+
+      if (log) {
+        logError('REQUEST: $request > timeout: $requestTimeout', timeoutError);
+      }
+
+      // A network error (status `0`): retried as one.
+      _completeOnError(
+        completer,
+        client,
+        request,
+        progressListener,
+        log,
+        0,
+        null,
+        timeoutError,
+      );
+    });
+
+    web.EventStreamProviders.abortEvent.forTarget(xhr).listen((e) {
+      if (!settle()) return;
+
+      if (log) {
+        logError('REQUEST: $request > aborted', e);
+      }
+
+      // A status `0`, not retried: the request was aborted on purpose.
+      _completeOnError(
+        completer,
+        client,
+        request,
+        progressListener,
+        log,
+        0,
+        null,
+        e,
+        allowRetry: false,
       );
     });
 
@@ -247,8 +336,9 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     bool log,
     int status,
     String? responseBody,
-    dynamic error,
-  ) async {
+    dynamic error, {
+    bool allowRetry = true,
+  }) async {
     var message = responseBody ?? _errorToString(error);
 
     var httpError = HttpError(
@@ -259,17 +349,19 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
       error,
     );
 
-    var requestCompleted = await _checkForRetry(
-      originalRequestCompleter,
-      client,
-      request,
-      progressListener,
-      log,
-      status,
-      httpError,
-    );
+    var requestCompleted =
+        allowRetry &&
+        await _checkForRetry(
+          originalRequestCompleter,
+          client,
+          request,
+          progressListener,
+          log,
+          status,
+          httpError,
+        );
 
-    if (!requestCompleted) {
+    if (!requestCompleted && !originalRequestCompleter.isCompleted) {
       var bodyError = HttpBody.from(message);
 
       var response = HttpResponse(
@@ -289,6 +381,7 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
   String _errorToString(Object? error) {
     if (error == null) return '';
     if (error is String) return error;
+    if (error is TimeoutException) return '$error';
 
     if (error.asJSAny.isA<web.Event>()) {
       var event = error as web.Event;
@@ -434,7 +527,9 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
           error: httpError,
           jsonDecoder: client.jsonDecoder,
         );
-        originalRequestCompleter.complete(response);
+        if (!originalRequestCompleter.isCompleted) {
+          originalRequestCompleter.complete(response);
+        }
         return true;
       }
     }
@@ -470,12 +565,16 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
         progressListener,
         log,
       );
-      originalRequestCompleter.complete(response);
+      if (!originalRequestCompleter.isCompleted) {
+        originalRequestCompleter.complete(response);
+      }
     } catch (error) {
       if (log) {
         logError('REQUEST: $request', error);
       }
-      originalRequestCompleter.completeError(error);
+      if (!originalRequestCompleter.isCompleted) {
+        originalRequestCompleter.completeError(error);
+      }
     }
     return true;
   }
