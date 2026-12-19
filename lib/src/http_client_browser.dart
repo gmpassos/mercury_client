@@ -50,6 +50,37 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
   @override
   void stderr(Object? o) => web.console.error(o?.jsify());
 
+  /// The `XMLHttpRequest`s sent and not settled yet (no `load`, `error`,
+  /// `abort` or `timeout` event). Used by [abortPendingRequests].
+  final Set<web.XMLHttpRequest> _inFlightXhrs = {};
+
+  /// The failed requests deciding whether to retry, or waiting to be
+  /// retried (a backoff delay, an authorization provider resolving a new
+  /// credential): no `XMLHttpRequest` in flight ([_inFlightXhrs]), but still
+  /// pending. Used by [abortPendingRequests], to stop them before the retry.
+  final Set<_PendingRetry> _pendingRetries = {};
+
+  /// Aborts the requests of this requester in flight (`XMLHttpRequest.abort`)
+  /// or waiting to be retried. Each completes with an error response of
+  /// status `0`, not retried.
+  ///
+  /// Returns the number of requests aborted.
+  @override
+  int abortPendingRequests() {
+    var xhrs = _inFlightXhrs.toList();
+    for (var xhr in xhrs) {
+      xhr.abort();
+    }
+
+    var retries = _pendingRetries.toList();
+    _pendingRetries.clear();
+    for (var retry in retries) {
+      retry.abort();
+    }
+
+    return xhrs.length + retries.length;
+  }
+
   @override
   Future<HttpResponse> doHttpRequest(
     HttpClient client,
@@ -76,6 +107,24 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     xhr.open(methodName, url, true);
 
     xhr.withCredentials = request.withCredentials;
+
+    var requestTimeout = client.effectiveRequestTimeout;
+    if (requestTimeout != null) {
+      xhr.timeout = requestTimeout.inMilliseconds;
+    }
+
+    _inFlightXhrs.add(xhr);
+
+    // Only one of `load`, `error`, `abort` or `timeout` should fire, but the
+    // [completer] must complete only once (a second completion throws inside
+    // an event listener, and the request would look pending forever).
+    var settled = false;
+    bool settle() {
+      if (settled) return false;
+      settled = true;
+      _inFlightXhrs.remove(xhr);
+      return true;
+    }
 
     if (request.responseType != null) {
       xhr.responseType = request.responseType!;
@@ -128,6 +177,8 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     }
 
     xhr.onLoad.listen((e) {
+      if (!settle()) return;
+
       if (progressListener != null) {
         try {
           progressListener(
@@ -187,6 +238,8 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     });
 
     xhr.onError.listen((e) {
+      if (!settle()) return;
+
       if (log) {
         logError('REQUEST: $request > status: ${xhr.status}', e);
       }
@@ -200,6 +253,56 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
         xhr.status,
         errorResponse?.asString,
         e,
+      );
+    });
+
+    // Without these listeners an aborted (`xhr.abort()`, a page unload) or
+    // timed out ([HttpClient.requestTimeout]) request never completed: only
+    // `load` or `error` were listened, and neither fires for them.
+
+    web.EventStreamProviders.timeoutEvent.forTarget(xhr).listen((e) {
+      if (!settle()) return;
+
+      var timeoutError = TimeoutException(
+        'Request timeout: $request',
+        requestTimeout,
+      );
+
+      if (log) {
+        logError('REQUEST: $request > timeout: $requestTimeout', timeoutError);
+      }
+
+      // A network error (status `0`): retried as one.
+      _completeOnError(
+        completer,
+        client,
+        request,
+        progressListener,
+        log,
+        0,
+        null,
+        timeoutError,
+      );
+    });
+
+    web.EventStreamProviders.abortEvent.forTarget(xhr).listen((e) {
+      if (!settle()) return;
+
+      if (log) {
+        logError('REQUEST: $request > aborted', e);
+      }
+
+      // A status `0`, not retried: the request was aborted on purpose.
+      _completeOnError(
+        completer,
+        client,
+        request,
+        progressListener,
+        log,
+        0,
+        null,
+        e,
+        allowRetry: false,
       );
     });
 
@@ -247,8 +350,9 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     bool log,
     int status,
     String? responseBody,
-    dynamic error,
-  ) async {
+    dynamic error, {
+    bool allowRetry = true,
+  }) async {
     var message = responseBody ?? _errorToString(error);
 
     var httpError = HttpError(
@@ -259,17 +363,57 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
       error,
     );
 
-    var requestCompleted = await _checkForRetry(
-      originalRequestCompleter,
-      client,
-      request,
-      progressListener,
-      log,
-      status,
-      httpError,
-    );
+    var requestCompleted = false;
 
-    if (!requestCompleted) {
+    if (allowRetry) {
+      // Pending (abortable) until retried, or until it's decided not to.
+      var retry = _PendingRetry();
+      _pendingRetries.add(retry);
+      try {
+        requestCompleted = await _checkForRetry(
+          originalRequestCompleter,
+          client,
+          request,
+          progressListener,
+          log,
+          status,
+          httpError,
+          retry,
+        );
+      } finally {
+        _pendingRetries.remove(retry);
+      }
+
+      // Aborted ([abortPendingRequests]) before the retry was sent: completed
+      // as an aborted request (not with the error that caused the retry).
+      if (retry.isAborted && !originalRequestCompleter.isCompleted) {
+        if (log) {
+          logError('REQUEST: $request > aborted (retry)', retry.abortError);
+        }
+
+        var abortMessage = _errorToString(retry.abortError);
+        originalRequestCompleter.complete(
+          HttpResponse(
+            request.method,
+            request.url,
+            request.requestURL,
+            0,
+            HttpBody.from(abortMessage),
+            error: HttpError(
+              request.url,
+              request.requestURL,
+              0,
+              abortMessage,
+              retry.abortError,
+            ),
+            jsonDecoder: client.jsonDecoder,
+          ),
+        );
+        return;
+      }
+    }
+
+    if (!requestCompleted && !originalRequestCompleter.isCompleted) {
       var bodyError = HttpBody.from(message);
 
       var response = HttpResponse(
@@ -289,6 +433,7 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
   String _errorToString(Object? error) {
     if (error == null) return '';
     if (error is String) return error;
+    if (error is TimeoutException) return '$error';
 
     if (error.asJSAny.isA<web.Event>()) {
       var event = error as web.Event;
@@ -306,6 +451,7 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     bool log,
     int status,
     HttpError httpError,
+    _PendingRetry retry,
   ) async {
     if (request.retries >= 3) {
       return false;
@@ -318,7 +464,12 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     // browser, without CORS headers, from a network error). A `401` is only
     // for it; a `0` not handled by it (no provider, or a static credential)
     // is a network issue ([_checkForRetryNetworkIssue]).
-    if (status == 0 || status == 401) {
+    //
+    // Except a timeout ([HttpError.isTimeout], a `0` of the `XMLHttpRequest`
+    // `timeout` event): never a hidden `401`, only a network issue. The
+    // authorization provider would resend any method (a `POST` too, maybe
+    // already processed by a slow server), or turn it into a `401`.
+    if ((status == 0 && !httpError.isTimeout) || status == 401) {
       var handled = await _checkForRetryAuthorizationProvider(
         originalRequestCompleter,
         client,
@@ -326,6 +477,7 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
         progressListener,
         log,
         httpError,
+        retry,
       );
       if (handled || status == 401) return handled;
     }
@@ -338,6 +490,7 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
       log,
       status,
       httpError,
+      retry,
     );
   }
 
@@ -359,6 +512,7 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     bool log,
     int status,
     HttpError httpError,
+    _PendingRetry retry,
   ) async {
     if (status == 504) {
       request.incrementRetries();
@@ -368,19 +522,25 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
         request,
         progressListener,
         log,
+        retry,
       );
     }
 
     if (status == 0 && networkErrorRetryMethods.contains(request.method)) {
       request.incrementRetries();
-      // Not at once: a network error usually lasts a moment.
-      await Future.delayed(Duration(milliseconds: 200 * request.retries));
+      // Not at once: a network error usually lasts a moment. Cut short by
+      // an abort ([abortPendingRequests]): completed at once, not retried.
+      await Future.any([
+        Future<void>.delayed(Duration(milliseconds: 200 * request.retries)),
+        retry.whenAborted,
+      ]);
       return _retryRequest(
         originalRequestCompleter,
         client,
         request,
         progressListener,
         log,
+        retry,
       );
     }
 
@@ -394,6 +554,7 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     ProgressListener? progressListener,
     bool log,
     HttpError httpError,
+    _PendingRetry retry,
   ) async {
     var authorization = request.authorization;
 
@@ -401,10 +562,22 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
       // Already resolved again by another rejected request: retried with it,
       // without resolving it again (that could discard a valid credential, or
       // invalidate it with a provider rotating its tokens).
+      //
+      // The provider (maybe asking the user, or never completing) is raced
+      // against an abort ([abortPendingRequests]): an aborted request is
+      // completed at once, without waiting for it. Its late result (or
+      // error, ignored by `Future.any`) is then discarded.
       var current = authorization.tryResolvedCredential;
       var credential = current != null && !_isSentCredential(request, current)
           ? current
-          : await authorization.resolveCredential(client, httpError);
+          : await Future.any<Credential?>([
+              authorization.resolveCredential(client, httpError),
+              retry.whenAborted.then((_) => null),
+            ]);
+
+      // Aborted while the credential was resolved: completed as aborted
+      // (by `_completeOnError`).
+      if (retry.isAborted) return false;
 
       if (credential != null) {
         request.incrementRetries();
@@ -418,6 +591,7 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
           request2,
           progressListener,
           log,
+          retry,
         );
       } else {
         var bodyError = HttpBody.from(httpError.message);
@@ -434,7 +608,9 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
           error: httpError,
           jsonDecoder: client.jsonDecoder,
         );
-        originalRequestCompleter.complete(response);
+        if (!originalRequestCompleter.isCompleted) {
+          originalRequestCompleter.complete(response);
+        }
         return true;
       }
     }
@@ -458,7 +634,16 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     HttpRequest request,
     ProgressListener? progressListener,
     bool log,
+    _PendingRetry retry,
   ) async {
+    // Aborted while waiting to be retried: not sent (completed as aborted by
+    // `_completeOnError`).
+    if (retry.isAborted) return false;
+
+    // Sent now: its `XMLHttpRequest` is in flight ([_inFlightXhrs]), aborted
+    // by an `abortPendingRequests` as any other (not counted twice).
+    _pendingRetries.remove(retry);
+
     try {
       if (log) {
         this.log('RETRY: ${request.retries} ; REQUEST: $request');
@@ -470,12 +655,16 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
         progressListener,
         log,
       );
-      originalRequestCompleter.complete(response);
+      if (!originalRequestCompleter.isCompleted) {
+        originalRequestCompleter.complete(response);
+      }
     } catch (error) {
       if (log) {
         logError('REQUEST: $request', error);
       }
-      originalRequestCompleter.completeError(error);
+      if (!originalRequestCompleter.isCompleted) {
+        originalRequestCompleter.completeError(error);
+      }
     }
     return true;
   }
@@ -536,6 +725,27 @@ class HttpClientRequesterBrowser extends HttpClientRequester {
     }
 
     return response;
+  }
+}
+
+/// A failed request of [HttpClientRequesterBrowser] that may be retried: no
+/// `XMLHttpRequest` in flight to abort, so [abort] marks it, and the retry
+/// is not sent (see `_retryRequest`).
+class _PendingRetry {
+  final Completer<void> _abortedCompleter = Completer<void>();
+
+  /// The error of [abort] (`null` if not aborted).
+  Object? abortError;
+
+  bool get isAborted => abortError != null;
+
+  /// Completes on [abort]: cuts short a retry backoff delay.
+  Future<void> get whenAborted => _abortedCompleter.future;
+
+  void abort() {
+    if (isAborted) return;
+    abortError = StateError('Request aborted (while waiting to be retried)');
+    _abortedCompleter.complete();
   }
 }
 

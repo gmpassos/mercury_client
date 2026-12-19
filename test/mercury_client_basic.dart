@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -1108,6 +1109,411 @@ void doBasicTests(TestServerChannel testServerChannel) {
       testOn: 'vm',
     );
   });
+
+  group('HttpClient (pending requests)', () {
+    setUp(() async {
+      await testServerChannel.initialize();
+      await testServerChannel.start();
+      await testServerChannel.waitOpen();
+    });
+
+    tearDown(() async {
+      await testServerChannel.close();
+    });
+
+    HttpClient newClient() =>
+        HttpClient('http://localhost:${testServerChannel.serverPort}/tests');
+
+    test('parallel requests', () async {
+      var client = newClient();
+      var client2 = newClient();
+
+      expect(HttpClient.pendingRequests, equals(0));
+
+      var counts = <int>[];
+      var subscription = HttpClient.onPendingRequestsChanged.listen(counts.add);
+
+      var requests = [
+        client.get('slow', parameters: {'ms': '200'}),
+        client.post('slow', parameters: {'ms': '100'}),
+        client2.get('slow', parameters: {'ms': '150'}),
+      ];
+
+      // Counted at once, before any asynchronous step:
+      expect(HttpClient.pendingRequests, equals(3));
+      expect(client.pendingRequestsCount, equals(2));
+      expect(client2.pendingRequestsCount, equals(1));
+
+      var responses = await Future.wait(requests);
+      expect(responses.map((r) => r.status), equals([200, 200, 200]));
+
+      expect(HttpClient.pendingRequests, equals(0));
+      expect(client.pendingRequestsCount, equals(0));
+      expect(client2.pendingRequestsCount, equals(0));
+
+      await Future.delayed(Duration.zero);
+      await subscription.cancel();
+      expect(counts, equals([1, 2, 3, 2, 1, 0]));
+    });
+
+    test('whenIdle: waits for chained requests', () async {
+      var client = newClient();
+
+      var chainDone = false;
+
+      // Each response starts the next request (with no gap):
+      unawaited(
+        client
+            .get('slow', parameters: {'ms': '100'})
+            .then((_) => client.get('slow', parameters: {'ms': '100'}))
+            .then((_) => client.get('slow', parameters: {'ms': '100'}))
+            .then((_) => chainDone = true),
+      );
+
+      var idle = await HttpClient.whenIdle(quiet: Duration(milliseconds: 50));
+      expect(idle, isTrue);
+      expect(chainDone, isTrue);
+      expect(HttpClient.pendingRequests, equals(0));
+    });
+
+    test('whenIdle: already idle', () async {
+      var init = DateTime.now();
+      var idle = await HttpClient.whenIdle(quiet: Duration(milliseconds: 20));
+      expect(idle, isTrue);
+      expect(DateTime.now().difference(init).inMilliseconds, lessThan(1000));
+    });
+
+    test('whenIdle: timeout', () async {
+      var client = newClient();
+
+      var request = client.get('slow', parameters: {'ms': '600'});
+
+      var idle = await HttpClient.whenIdle(
+        timeout: Duration(milliseconds: 100),
+      );
+      expect(idle, isFalse);
+      expect(HttpClient.pendingRequests, equals(1));
+
+      await request;
+      expect(HttpClient.pendingRequests, equals(0));
+    });
+
+    test('retried request: pending until the retry completes', () async {
+      var client = newClient();
+
+      var counts = <int>[];
+      var subscription = HttpClient.onPendingRequestsChanged.listen(counts.add);
+
+      // A `504` then OK: retried by the browser client (under the same
+      // pending request).
+      var response = await client.get('504-once', parameters: {'id': 'p'});
+      expect(response.status, anyOf(200, 504));
+      expect(HttpClient.pendingRequests, equals(0));
+
+      await Future.delayed(Duration.zero);
+      await subscription.cancel();
+      expect(counts, equals([1, 0]));
+    });
+
+    test('failing request', () async {
+      // Port 1: refused (a browser: an unsafe port). A `POST` is not retried.
+      var client = HttpClient('http://localhost:1/');
+
+      try {
+        var response = await client.post('foo', body: 'x');
+        // Browser: an error response.
+        expect(response.status, equals(0));
+      } catch (e) {
+        // VM: the connection error is thrown.
+        expect(e, isNotNull);
+      }
+
+      expect(HttpClient.pendingRequests, equals(0));
+      expect(client.pendingRequestsCount, equals(0));
+    });
+
+    test('throwing interceptor', () async {
+      var client = newClient()..interceptor = _ThrowingInterceptor(true);
+
+      await expectLater(client.get('foo'), throwsStateError);
+      expect(HttpClient.pendingRequests, equals(0));
+
+      client.interceptor = _ThrowingInterceptor(false);
+
+      await expectLater(client.get('foo'), throwsStateError);
+      expect(HttpClient.pendingRequests, equals(0));
+      expect(client.pendingRequestsCount, equals(0));
+    });
+
+    test('throwing authorization provider', () async {
+      var client = newClient()
+        ..authorization = Authorization.fromProvider((client, lastError) async {
+          await Future.delayed(Duration(milliseconds: 10));
+          throw StateError('no credential');
+        });
+
+      var request = client.get('foo');
+      // Pending while the authorization is resolved:
+      expect(HttpClient.pendingRequests, equals(1));
+
+      // Thrown, or a request without a credential: never stuck as pending.
+      try {
+        await request;
+      } catch (_) {}
+      expect(HttpClient.pendingRequests, equals(0));
+    });
+
+    test('requestTimeout', () async {
+      var client = newClient()..requestTimeout = Duration(milliseconds: 200);
+
+      var init = DateTime.now();
+      // A `POST`: not retried after the timeout (a network error).
+      var response = await client.post('slow', parameters: {'ms': '3000'});
+      var elapsed = DateTime.now().difference(init);
+
+      expect(response.status, equals(0));
+      expect(response.isError, isTrue);
+      var error = response.error;
+      expect(error, isA<HttpError>());
+      expect((error as HttpError).isTimeout, isTrue);
+      expect(elapsed.inMilliseconds, lessThan(2000));
+      expect(HttpClient.pendingRequests, equals(0));
+
+      // Fast enough: OK.
+      var response2 = await client.get('slow', parameters: {'ms': '10'});
+      expect(response2.status, equals(200));
+      expect(response2.bodyAsString, equals('slow: 10'));
+
+      // Kept by `withBaseURL`:
+      expect(
+        client.withBaseURL('http://localhost:1/').requestTimeout,
+        equals(Duration(milliseconds: 200)),
+      );
+    });
+
+    test('defaultRequestTimeout', () async {
+      HttpClient.defaultRequestTimeout = Duration(milliseconds: 200);
+      try {
+        var client = newClient();
+        expect(
+          client.effectiveRequestTimeout,
+          equals(Duration(milliseconds: 200)),
+        );
+
+        var response = await client.post('slow', parameters: {'ms': '3000'});
+        expect(response.status, equals(0));
+        expect((response.error as HttpError).isTimeout, isTrue);
+
+        // `Duration.zero`: no limit, even with a default.
+        client.requestTimeout = Duration.zero;
+        expect(client.effectiveRequestTimeout, isNull);
+        var response2 = await client.post('slow', parameters: {'ms': '400'});
+        expect(response2.status, equals(200));
+      } finally {
+        HttpClient.defaultRequestTimeout = null;
+      }
+
+      expect(newClient().effectiveRequestTimeout, isNull);
+    });
+
+    test('requestTimeout: a timed out GET is retried', () async {
+      var client = newClient()
+        ..requestTimeout = Duration(milliseconds: 100)
+        // Also the timeout logged:
+        ..logRequests = true;
+
+      var response = await client.get('slow', parameters: {'ms': '3000'});
+      expect(response.status, equals(0));
+      expect((response.error as HttpError).isTimeout, isTrue);
+      expect(HttpClient.pendingRequests, equals(0));
+    });
+
+    test(
+      'requestTimeout: a body still arriving is not processed after it',
+      () async {
+        var responsesProcessed = 0;
+
+        var client = newClient()
+          ..requestTimeout = Duration(milliseconds: 300)
+          // The `slow-body` response has a token in `X-Access-Token`.
+          ..autoChangeAuthorizationToBearerToken('X-Access-Token')
+          ..responseProcessor = (client, request, response) =>
+              responsesProcessed++;
+
+        var timedOut = false;
+        var progressAfterTimeout = 0;
+
+        // A `POST`: not retried after the timeout. The headers and a first
+        // part of the body arrive at once, the rest after 800 ms.
+        var response = await client.post(
+          'slow-body',
+          parameters: {'ms': '800'},
+          progressListener: (request, loaded, total, ratio, upload) {
+            if (timedOut && !upload) progressAfterTimeout++;
+          },
+        );
+        timedOut = true;
+
+        expect(response.status, equals(0));
+        expect((response.error as HttpError).isTimeout, isTrue);
+        expect(HttpClient.pendingRequests, equals(0));
+
+        // After the end of the body: the timed out request was stopped,
+        // nothing of its response was processed.
+        await Future.delayed(Duration(milliseconds: 1000));
+
+        expect(progressAfterTimeout, equals(0));
+        expect(responsesProcessed, equals(0));
+        expect(client.authorization, isNull);
+      },
+    );
+
+    test(
+      'a malformed text body: the request fails (not an uncaught error)',
+      () async {
+        var client = newClient();
+
+        // Bytes `0..255` as UTF-8 text: malformed (e.g. a lone `0x80`).
+        await expectLater(
+          client.get(
+            'bytes',
+            parameters: {'size': '256', 'type': 'text/plain; charset=utf-8'},
+          ),
+          throwsA(isA<FormatException>()),
+        );
+        expect(HttpClient.pendingRequests, equals(0));
+      },
+      // A browser decodes a text body itself.
+      testOn: 'vm',
+    );
+
+    test(
+      'requestTimeout: a connection never established',
+      () async {
+        // Not routable: the connection is never established (no answer).
+        var client = HttpClient('http://10.255.255.1:9/')
+          ..requestTimeout = Duration(milliseconds: 300);
+
+        var init = DateTime.now();
+
+        HttpResponse response;
+        try {
+          response = await client.post('foo', body: 'x');
+        } catch (e) {
+          // A network refusing it at once (no route): no timeout to test.
+          // (A `SocketException`: `dart:io` can't be imported here.)
+          var elapsed = DateTime.now().difference(init);
+          if (elapsed.inMilliseconds < 300) {
+            markTestSkipped('10.255.255.1 refused at once: $e');
+            return;
+          }
+          rethrow;
+        }
+
+        var elapsed = DateTime.now().difference(init);
+
+        // The timeout response, not the connection timeout error (a
+        // `SocketException`) of `dart:io`.
+        expect(response.status, equals(0));
+        expect(response.error, isA<HttpError>());
+        expect((response.error as HttpError).isTimeout, isTrue);
+        expect(elapsed.inMilliseconds, lessThan(2000));
+        expect(HttpClient.pendingRequests, equals(0));
+      },
+      // A browser can't tell a timeout of the connection from the request's.
+      testOn: 'vm',
+    );
+
+    test(
+      'requestTimeout: concurrent clients sharing a requester keep their own '
+      'connection timeout',
+      () async {
+        // Not routable: each connection lasts until its connection timeout
+        // (the `requestTimeout` + a margin) or its request's timeout.
+        var clientLong = HttpClient('http://10.255.255.1:9/')
+          ..requestTimeout = Duration(milliseconds: 2500);
+        // Shares `clientLong`'s requester (a different base URL: the same
+        // would return `clientLong` itself).
+        var clientShort = clientLong.withBaseURL('http://10.255.255.1:9/b/')
+          ..requestTimeout = Duration(milliseconds: 200);
+        expect(
+          identical(clientShort.clientRequester, clientLong.clientRequester),
+          isTrue,
+        );
+
+        var init = DateTime.now();
+
+        // Both connecting at once: had `clientShort`'s connection timeout
+        // (~1.2 s) been applied to `clientLong`'s connection too, it would
+        // fail with a connection error before its own 2.5 s timeout.
+        var responseLongFuture = _postToNonRoutable(clientLong, init);
+        var responseShortFuture = _postToNonRoutable(clientShort, init);
+
+        var (responseShort, elapsedShort) = await responseShortFuture;
+        var (responseLong, elapsedLong) = await responseLongFuture;
+
+        if (responseShort == null || responseLong == null) {
+          markTestSkipped('10.255.255.1 refused at once');
+          return;
+        }
+
+        expect(responseShort.status, equals(0));
+        expect((responseShort.error as HttpError).isTimeout, isTrue);
+        expect(elapsedShort.inMilliseconds, lessThan(1000));
+
+        // Its own timeout response, not an earlier connection error.
+        expect(responseLong.status, equals(0));
+        expect((responseLong.error as HttpError).isTimeout, isTrue);
+        expect(elapsedLong.inMilliseconds, greaterThanOrEqualTo(2400));
+
+        expect(HttpClient.pendingRequests, equals(0));
+      },
+      // A browser can't tell a timeout of the connection from the request's.
+      testOn: 'vm',
+    );
+  });
+}
+
+/// A `POST` by [client] to a non-routable address, for the connection
+/// timeout tests: its response (`null` if refused at once: no timeout to
+/// test there) and the time elapsed since [init].
+Future<(HttpResponse?, Duration)> _postToNonRoutable(
+  HttpClient client,
+  DateTime init,
+) async {
+  try {
+    var response = await client.post('foo', body: 'x');
+    return (response, DateTime.now().difference(init));
+  } catch (e) {
+    var elapsed = DateTime.now().difference(init);
+    // A network refusing it at once (no route).
+    if (elapsed.inMilliseconds < 200) return (null, elapsed);
+    // Any other error (e.g. the connection timing out) fails the test.
+    rethrow;
+  }
+}
+
+/// Throws in [filterRequest] ([throwOnRequest]) or in [filterResponse].
+class _ThrowingInterceptor extends HttpClientInterceptor {
+  final bool throwOnRequest;
+
+  _ThrowingInterceptor(this.throwOnRequest);
+
+  @override
+  String? filterRequest(
+    HttpClient client,
+    HttpMethod method,
+    String url,
+    Map<String, String>? headers,
+  ) {
+    if (throwOnRequest) throw StateError('filterRequest');
+    return null;
+  }
+
+  @override
+  HttpResponse? filterResponse(HttpClient client, HttpResponse response) {
+    throw StateError('filterResponse');
+  }
 }
 
 /// Adds the header `X-Test` to every request, and counts the responses.

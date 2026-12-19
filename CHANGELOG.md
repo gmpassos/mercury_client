@@ -1,3 +1,44 @@
+## 2.5.0
+
+- `HttpClient`: pending requests tracking.
+  - `HttpClient.pendingRequests` (all the clients) and `pendingRequestsCount`
+    (an instance): a request is pending from the call until its `Future`
+    completes (an asynchronous authorization, the retries and the
+    interceptor included; an error thrown, also by an interceptor, never
+    leaves it counted). Requests made calling the `clientRequester` directly
+    are not counted.
+  - `HttpClient.onPendingRequestsChanged`: a `Stream` of the count.
+  - `HttpClient.whenIdle({quiet, timeout})`: completes once no request is
+    pending for `quiet` (`false` if `timeout` passes first).
+- `HttpClient.requestTimeout` (default `null`: no limit): a request attempt
+  that times out completes with an error response of status `0`, with an
+  `HttpError` whose `isTimeout` is `true`. Handled as a network error (the
+  browser client retries a safe method, without asking the authorization
+  provider again: a `POST` is never resent). Kept by `withBaseURL`.
+  - `HttpClient.defaultRequestTimeout` (static): for the clients without a
+    `requestTimeout` (`Duration.zero`: no limit). `effectiveRequestTimeout`:
+    the one applied.
+  - Browser: `XMLHttpRequest.timeout`.
+  - VM: the connection timeout (also a timeout response, not a
+    `SocketException`) and a timeout of the response. A timed out request
+    is stopped (its connection closed, also while its body is arriving): no
+    `progressListener` call, `responseProcessor` or token of
+    `autoChangeAuthorizationToBearerToken` after the timeout. Clients with
+    different timeouts sharing a requester (`withBaseURL`) keep their own
+    connection timeout (a `dart:io` client per timeout).
+- `HttpClientRequester.abortPendingRequests`: aborts the requests in flight
+  or waiting to be retried (browser: `XMLHttpRequest.abort`; a status `0`
+  error response, not retried), also one whose authorization provider is
+  still resolving a new credential (not waiting for it). The other
+  requesters don't abort (return `0`).
+- Fixes:
+  - Browser: an aborted or timed out request never completed (only the
+    `load` and `error` events were listened). Its `Future` now completes, at
+    most once.
+- Tests:
+  - Test server: a `slow` route (`?ms=n`), answered concurrently, and a
+    `slow-body` route (the body's end after `?ms=n`).
+
 ## 2.4.1
 
 - SDK: `^3.13.0`.

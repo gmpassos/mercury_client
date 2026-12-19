@@ -173,6 +173,10 @@ class HttpError extends Error with WithHttpStatus {
   /// If has the field [message]
   bool get hasMessage => message.isNotEmpty;
 
+  /// Whether the request timed out ([HttpClient.requestTimeout]): the
+  /// [error] is a [TimeoutException].
+  bool get isTimeout => error is TimeoutException;
+
   /// If is an OAuth Authorization Error. Only if response contains a JSON
   /// with matching entries and status is: 0, 400 or 401.
   ///
@@ -2496,6 +2500,14 @@ abstract class HttpClientRequester {
     return httpBody;
   }
 
+  /// Aborts the requests of this requester in flight (or waiting to be
+  /// retried): each completes with an error response of status `0`, not
+  /// retried. Returns the number of requests aborted.
+  ///
+  /// Only the browser requester aborts requests (`XMLHttpRequest.abort`):
+  /// the others return `0`.
+  int abortPendingRequests() => 0;
+
   /// Closes the [HttpClientRequester] and internal instances.
   void close() {}
 }
@@ -2666,6 +2678,140 @@ class HttpClient {
 
   String? userAgent;
 
+  /// The maximum time of a request (each attempt, when retried). `null`
+  /// (the default): the [defaultRequestTimeout]. [Duration.zero]: no limit,
+  /// even with a [defaultRequestTimeout].
+  ///
+  /// A request that times out completes with an error [HttpResponse] of
+  /// status `0`, whose [HttpResponse.error] is an [HttpError] with
+  /// [HttpError.isTimeout]. It's handled as any other network error (the
+  /// browser client retries a safe method; the authorization provider is
+  /// not asked again). A timed out request is stopped: nothing of its
+  /// response is processed after the timeout.
+  ///
+  /// See [effectiveRequestTimeout].
+  Duration? requestTimeout;
+
+  /// The [requestTimeout] of the clients without one. `null` (the default):
+  /// no limit.
+  ///
+  /// Useful to limit the requests of clients created elsewhere, e.g. by a
+  /// test runner, so a request that hangs fails instead.
+  static Duration? defaultRequestTimeout;
+
+  /// The request timeout applied: [requestTimeout], or the
+  /// [defaultRequestTimeout]. `null` if there's no limit.
+  Duration? get effectiveRequestTimeout {
+    var timeout = requestTimeout ?? defaultRequestTimeout;
+    return timeout != null && timeout > Duration.zero ? timeout : null;
+  }
+
+  //////////////
+  // Pending requests tracking.
+
+  /// The number of requests of all the [HttpClient]s not completed yet.
+  static int _pendingRequestsTotal = 0;
+
+  /// The number of requests of all the [HttpClient]s not completed yet:
+  /// counted from the call (before an asynchronous [authorization]
+  /// resolution) until the returned [Future] completes (after the retries
+  /// and the [interceptor]).
+  ///
+  /// Only the requests made through the [HttpClient] methods are counted,
+  /// not ones made calling its [clientRequester] directly.
+  static int get pendingRequests => _pendingRequestsTotal;
+
+  /// The [StreamController] of [onPendingRequestsChanged]. Broadcast and
+  /// asynchronous: a listener never runs inside a request call.
+  static final StreamController<int> _onPendingRequestsChangedController =
+      StreamController<int>.broadcast();
+
+  /// Fires the new [pendingRequests] each time it changes.
+  static Stream<int> get onPendingRequestsChanged =>
+      _onPendingRequestsChangedController.stream;
+
+  /// Completes when no request is pending ([pendingRequests] `== 0`) for
+  /// [quiet]: a response often triggers another request (a chained one),
+  /// which a check of [pendingRequests] alone would miss.
+  ///
+  /// Returns `false` if [timeout] passes first, `true` otherwise.
+  static Future<bool> whenIdle({
+    Duration quiet = const Duration(milliseconds: 50),
+    Duration? timeout,
+  }) {
+    var completer = Completer<bool>();
+
+    Timer? quietTimer;
+    Timer? timeoutTimer;
+    StreamSubscription<int>? subscription;
+
+    void finish(bool idle) {
+      if (completer.isCompleted) return;
+      quietTimer?.cancel();
+      timeoutTimer?.cancel();
+      subscription?.cancel();
+      completer.complete(idle);
+    }
+
+    // (Re)starts the quiet period, only while nothing is pending. Any change
+    // of the count restarts it: a request started and finished within the
+    // period is not idle time.
+    void restartQuietPeriod() {
+      quietTimer?.cancel();
+      quietTimer = null;
+      if (_pendingRequestsTotal != 0) return;
+
+      quietTimer = Timer(quiet, () {
+        // The change events are asynchronous: a request may have started
+        // after the last event delivered (its event comes next and restarts
+        // the period).
+        if (_pendingRequestsTotal == 0) finish(true);
+      });
+    }
+
+    subscription = onPendingRequestsChanged.listen((_) => restartQuietPeriod());
+
+    if (timeout != null) {
+      timeoutTimer = Timer(timeout, () => finish(false));
+    }
+
+    restartQuietPeriod();
+
+    return completer.future;
+  }
+
+  /// The number of requests of this instance not completed yet.
+  /// See [pendingRequests].
+  int _pendingRequestsCount = 0;
+
+  /// The number of requests of this instance not completed yet.
+  /// See [pendingRequests].
+  int get pendingRequestsCount => _pendingRequestsCount;
+
+  /// Counts a request as pending (see [pendingRequests]). Called at the
+  /// start of each request method, always paired with [_endPendingRequest]
+  /// in a `finally`, so a thrown error (also of an [interceptor]) never
+  /// leaves the count stuck.
+  void _beginPendingRequest() {
+    ++_pendingRequestsCount;
+    ++_pendingRequestsTotal;
+    _notifyPendingRequestsChanged();
+  }
+
+  /// Ends a request counted by [_beginPendingRequest].
+  void _endPendingRequest() {
+    --_pendingRequestsCount;
+    --_pendingRequestsTotal;
+    _notifyPendingRequestsChanged();
+  }
+
+  /// Fires [onPendingRequestsChanged], only when listened: usually nothing
+  /// listens, and an event per request change would be wasted work.
+  static void _notifyPendingRequestsChanged() {
+    var controller = _onPendingRequestsChangedController;
+    if (controller.hasListener) controller.add(_pendingRequestsTotal);
+  }
+
   HttpClient(String baseURL, [HttpClientRequester? clientRequester]) {
     var baseURL2 = baseURL.trimLeft();
 
@@ -2691,7 +2837,8 @@ class HttpClient {
       return this;
     }
     var httpClient = HttpClient(baseURL, clientRequester)
-      ..userAgent = userAgent;
+      ..userAgent = userAgent
+      ..requestTimeout = requestTimeout;
 
     if (preserveAuthorization) {
       httpClient._authorization = _authorization;
@@ -3041,23 +3188,29 @@ class HttpClient {
     String? accept,
     ProgressListener? progressListener,
   }) async {
-    var authorizationOr = _buildRequestAuthorization(authorization);
-    var requestAuthorization = authorizationOr is Future<Authorization?>
-        ? await authorizationOr
-        : authorizationOr;
-    return _clientRequester.request(
-      this,
-      method,
-      url,
-      headers: headers,
-      authorization: requestAuthorization,
-      queryParameters: _toParametersMapOfString(queryParameters),
-      noQueryString: noQueryString,
-      body: body,
-      contentType: contentType,
-      accept: accept,
-      progressListener: progressListener,
-    );
+    _beginPendingRequest();
+    try {
+      var authorizationOr = _buildRequestAuthorization(authorization);
+      var requestAuthorization = authorizationOr is Future<Authorization?>
+          ? await authorizationOr
+          : authorizationOr;
+      // Awaited (not returned): the request is pending until it completes.
+      return await _clientRequester.request(
+        this,
+        method,
+        url,
+        headers: headers,
+        authorization: requestAuthorization,
+        queryParameters: _toParametersMapOfString(queryParameters),
+        noQueryString: noQueryString,
+        body: body,
+        contentType: contentType,
+        accept: accept,
+        progressListener: progressListener,
+      );
+    } finally {
+      _endPendingRequest();
+    }
   }
 
   //////////////
@@ -3073,21 +3226,26 @@ class HttpClient {
     String? responseType,
     ProgressListener? progressListener,
   }) async {
-    var parametersMapStr = _toParametersMapOfString(parameters);
-    var url = _buildURL(path, fullPath, parametersMapStr, true);
-    var authorizationOr = _buildRequestAuthorization(authorization);
-    var requestAuthorization = authorizationOr is Future<Authorization?>
-        ? await authorizationOr
-        : authorizationOr;
-    return _clientRequester.requestGET(
-      this,
-      url,
-      headers: headers,
-      authorization: requestAuthorization,
-      accept: accept,
-      responseType: responseType,
-      progressListener: progressListener,
-    );
+    _beginPendingRequest();
+    try {
+      var parametersMapStr = _toParametersMapOfString(parameters);
+      var url = _buildURL(path, fullPath, parametersMapStr, true);
+      var authorizationOr = _buildRequestAuthorization(authorization);
+      var requestAuthorization = authorizationOr is Future<Authorization?>
+          ? await authorizationOr
+          : authorizationOr;
+      return await _clientRequester.requestGET(
+        this,
+        url,
+        headers: headers,
+        authorization: requestAuthorization,
+        accept: accept,
+        responseType: responseType,
+        progressListener: progressListener,
+      );
+    } finally {
+      _endPendingRequest();
+    }
   }
 
   /// Does a HEAD request.
@@ -3099,19 +3257,24 @@ class HttpClient {
     Map<String, Object?>? parameters,
     ProgressListener? progressListener,
   }) async {
-    var parametersMapStr = _toParametersMapOfString(parameters);
-    var url = _buildURL(path, fullPath, parametersMapStr, true);
-    var authorizationOr = _buildRequestAuthorization(authorization);
-    var requestAuthorization = authorizationOr is Future<Authorization?>
-        ? await authorizationOr
-        : authorizationOr;
-    return _clientRequester.requestHEAD(
-      this,
-      url,
-      headers: headers,
-      authorization: requestAuthorization,
-      progressListener: progressListener,
-    );
+    _beginPendingRequest();
+    try {
+      var parametersMapStr = _toParametersMapOfString(parameters);
+      var url = _buildURL(path, fullPath, parametersMapStr, true);
+      var authorizationOr = _buildRequestAuthorization(authorization);
+      var requestAuthorization = authorizationOr is Future<Authorization?>
+          ? await authorizationOr
+          : authorizationOr;
+      return await _clientRequester.requestHEAD(
+        this,
+        url,
+        headers: headers,
+        authorization: requestAuthorization,
+        progressListener: progressListener,
+      );
+    } finally {
+      _endPendingRequest();
+    }
   }
 
   /// Does an OPTIONS request.
@@ -3123,19 +3286,24 @@ class HttpClient {
     Map<String, Object?>? parameters,
     ProgressListener? progressListener,
   }) async {
-    var parametersMapStr = _toParametersMapOfString(parameters);
-    var url = _buildURL(path, fullPath, parametersMapStr, true);
-    var authorizationOr = _buildRequestAuthorization(authorization);
-    var requestAuthorization = authorizationOr is Future<Authorization?>
-        ? await authorizationOr
-        : authorizationOr;
-    return _clientRequester.requestOPTIONS(
-      this,
-      url,
-      headers: headers,
-      authorization: requestAuthorization,
-      progressListener: progressListener,
-    );
+    _beginPendingRequest();
+    try {
+      var parametersMapStr = _toParametersMapOfString(parameters);
+      var url = _buildURL(path, fullPath, parametersMapStr, true);
+      var authorizationOr = _buildRequestAuthorization(authorization);
+      var requestAuthorization = authorizationOr is Future<Authorization?>
+          ? await authorizationOr
+          : authorizationOr;
+      return await _clientRequester.requestOPTIONS(
+        this,
+        url,
+        headers: headers,
+        authorization: requestAuthorization,
+        progressListener: progressListener,
+      );
+    } finally {
+      _endPendingRequest();
+    }
   }
 
   /// Does a POST request.
@@ -3152,33 +3320,38 @@ class HttpClient {
     String? responseType,
     ProgressListener? progressListener,
   }) async {
-    var parametersMapStr = _toParametersMapOfString(parameters);
-    var url = _buildURL(path, fullPath, parametersMapStr);
+    _beginPendingRequest();
+    try {
+      var parametersMapStr = _toParametersMapOfString(parameters);
+      var url = _buildURL(path, fullPath, parametersMapStr);
 
-    var retUrlParameters = _buildURLAndParameters(
-      url,
-      parametersMapStr,
-      queryString,
-    );
-    url = retUrlParameters.key;
-    parametersMapStr = retUrlParameters.value;
+      var retUrlParameters = _buildURLAndParameters(
+        url,
+        parametersMapStr,
+        queryString,
+      );
+      url = retUrlParameters.key;
+      parametersMapStr = retUrlParameters.value;
 
-    var authorizationOr = _buildRequestAuthorization(authorization);
-    var requestAuthorization = authorizationOr is Future<Authorization?>
-        ? await authorizationOr
-        : authorizationOr;
-    return _clientRequester.requestPOST(
-      this,
-      url,
-      headers: headers,
-      authorization: requestAuthorization,
-      queryParameters: parametersMapStr,
-      body: body,
-      contentType: contentType,
-      accept: accept,
-      responseType: responseType,
-      progressListener: progressListener,
-    );
+      var authorizationOr = _buildRequestAuthorization(authorization);
+      var requestAuthorization = authorizationOr is Future<Authorization?>
+          ? await authorizationOr
+          : authorizationOr;
+      return await _clientRequester.requestPOST(
+        this,
+        url,
+        headers: headers,
+        authorization: requestAuthorization,
+        queryParameters: parametersMapStr,
+        body: body,
+        contentType: contentType,
+        accept: accept,
+        responseType: responseType,
+        progressListener: progressListener,
+      );
+    } finally {
+      _endPendingRequest();
+    }
   }
 
   /// Does a PUT request.
@@ -3195,33 +3368,38 @@ class HttpClient {
     String? responseType,
     ProgressListener? progressListener,
   }) async {
-    var parametersMapStr = _toParametersMapOfString(parameters);
-    var url = _buildURL(path, fullPath, parametersMapStr);
+    _beginPendingRequest();
+    try {
+      var parametersMapStr = _toParametersMapOfString(parameters);
+      var url = _buildURL(path, fullPath, parametersMapStr);
 
-    var retUrlParameters = _buildURLAndParameters(
-      url,
-      parametersMapStr,
-      queryString,
-    );
-    url = retUrlParameters.key;
-    parametersMapStr = retUrlParameters.value;
+      var retUrlParameters = _buildURLAndParameters(
+        url,
+        parametersMapStr,
+        queryString,
+      );
+      url = retUrlParameters.key;
+      parametersMapStr = retUrlParameters.value;
 
-    var authorizationOr = _buildRequestAuthorization(authorization);
-    var requestAuthorization = authorizationOr is Future<Authorization?>
-        ? await authorizationOr
-        : authorizationOr;
-    return _clientRequester.requestPUT(
-      this,
-      url,
-      headers: headers,
-      authorization: requestAuthorization,
-      queryParameters: parametersMapStr,
-      body: body,
-      contentType: contentType,
-      accept: accept,
-      responseType: responseType,
-      progressListener: progressListener,
-    );
+      var authorizationOr = _buildRequestAuthorization(authorization);
+      var requestAuthorization = authorizationOr is Future<Authorization?>
+          ? await authorizationOr
+          : authorizationOr;
+      return await _clientRequester.requestPUT(
+        this,
+        url,
+        headers: headers,
+        authorization: requestAuthorization,
+        queryParameters: parametersMapStr,
+        body: body,
+        contentType: contentType,
+        accept: accept,
+        responseType: responseType,
+        progressListener: progressListener,
+      );
+    } finally {
+      _endPendingRequest();
+    }
   }
 
   /// Does a PATCH request.
@@ -3238,33 +3416,38 @@ class HttpClient {
     String? responseType,
     ProgressListener? progressListener,
   }) async {
-    var parametersMapStr = _toParametersMapOfString(parameters);
-    var url = _buildURL(path, fullPath, parametersMapStr);
+    _beginPendingRequest();
+    try {
+      var parametersMapStr = _toParametersMapOfString(parameters);
+      var url = _buildURL(path, fullPath, parametersMapStr);
 
-    var retUrlParameters = _buildURLAndParameters(
-      url,
-      parametersMapStr,
-      queryString,
-    );
-    url = retUrlParameters.key;
-    parametersMapStr = retUrlParameters.value;
+      var retUrlParameters = _buildURLAndParameters(
+        url,
+        parametersMapStr,
+        queryString,
+      );
+      url = retUrlParameters.key;
+      parametersMapStr = retUrlParameters.value;
 
-    var authorizationOr = _buildRequestAuthorization(authorization);
-    var requestAuthorization = authorizationOr is Future<Authorization?>
-        ? await authorizationOr
-        : authorizationOr;
-    return _clientRequester.requestPATCH(
-      this,
-      url,
-      headers: headers,
-      authorization: requestAuthorization,
-      queryParameters: parametersMapStr,
-      body: body,
-      contentType: contentType,
-      accept: accept,
-      responseType: responseType,
-      progressListener: progressListener,
-    );
+      var authorizationOr = _buildRequestAuthorization(authorization);
+      var requestAuthorization = authorizationOr is Future<Authorization?>
+          ? await authorizationOr
+          : authorizationOr;
+      return await _clientRequester.requestPATCH(
+        this,
+        url,
+        headers: headers,
+        authorization: requestAuthorization,
+        queryParameters: parametersMapStr,
+        body: body,
+        contentType: contentType,
+        accept: accept,
+        responseType: responseType,
+        progressListener: progressListener,
+      );
+    } finally {
+      _endPendingRequest();
+    }
   }
 
   /// Does a DELETE request.
@@ -3281,28 +3464,37 @@ class HttpClient {
     String? responseType,
     ProgressListener? progressListener,
   }) async {
-    var url = _buildURL(path, fullPath, parameters);
+    _beginPendingRequest();
+    try {
+      var url = _buildURL(path, fullPath, parameters);
 
-    var retUrlParameters = _buildURLAndParameters(url, parameters, queryString);
-    url = retUrlParameters.key;
-    parameters = retUrlParameters.value;
+      var retUrlParameters = _buildURLAndParameters(
+        url,
+        parameters,
+        queryString,
+      );
+      url = retUrlParameters.key;
+      parameters = retUrlParameters.value;
 
-    var authorizationOr = _buildRequestAuthorization(authorization);
-    var requestAuthorization = authorizationOr is Future<Authorization?>
-        ? await authorizationOr
-        : authorizationOr;
-    return _clientRequester.requestDELETE(
-      this,
-      url,
-      headers: headers,
-      authorization: requestAuthorization,
-      queryParameters: parameters,
-      body: body,
-      contentType: contentType,
-      accept: accept,
-      responseType: responseType,
-      progressListener: progressListener,
-    );
+      var authorizationOr = _buildRequestAuthorization(authorization);
+      var requestAuthorization = authorizationOr is Future<Authorization?>
+          ? await authorizationOr
+          : authorizationOr;
+      return await _clientRequester.requestDELETE(
+        this,
+        url,
+        headers: headers,
+        authorization: requestAuthorization,
+        queryParameters: parameters,
+        body: body,
+        contentType: contentType,
+        accept: accept,
+        responseType: responseType,
+        progressListener: progressListener,
+      );
+    } finally {
+      _endPendingRequest();
+    }
   }
 
   //////////////
