@@ -38,6 +38,10 @@ class TestServer {
         // Not awaited: the requests are answered one at a time, and a slow
         // one would delay the others (e.g. the ones of a timeout test).
         _processTestRequestSlow(request);
+      } else if (request.uri.path.endsWith('/slow-body') &&
+          request.method != 'OPTIONS') {
+        // Not awaited (as `slow`).
+        _processTestRequestSlowBody(request);
       } else if (request.method == 'OPTION') {
         await _processOptionRequest(request);
       } else {
@@ -206,6 +210,32 @@ class TestServer {
       request.response.write('slow: $ms');
       await request.response.close();
     } catch (_) {}
+  }
+
+  /// Answers at once with the headers (with the header `X-Access-Token`) and
+  /// a first part of the body, and the rest after `?ms=n` milliseconds
+  /// (default `1000`): a body still arriving when the client times out.
+  Future _processTestRequestSlowBody(io.HttpRequest request) async {
+    var ms = int.tryParse(request.uri.queryParameters['ms'] ?? '') ?? 1000;
+    try {
+      request.response.statusCode = 200;
+      _setResponseCORS(request);
+      request.response.headers.contentType = io.ContentType.text;
+      request.response.headers.add(
+        'X-Access-Token',
+        'TK-SLOW-BODY',
+        preserveHeaderCase: true,
+      );
+      // A large first part: sent at once (not buffered by the server), and
+      // a browser receives it (a `progress` event) before the timeout.
+      request.response.write('slow-body: ${'.' * 4096} ');
+      await request.response.flush();
+      await Future.delayed(Duration(milliseconds: ms));
+      request.response.write('end');
+      await request.response.close();
+    } catch (_) {
+      // The client closed the connection (e.g. it timed out).
+    }
   }
 
   /// Answers with a token in the header `X-Access-Token`.

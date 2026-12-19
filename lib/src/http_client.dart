@@ -2500,9 +2500,9 @@ abstract class HttpClientRequester {
     return httpBody;
   }
 
-  /// Aborts the requests of this requester in flight: each completes with an
-  /// error response of status `0`, not retried. Returns the number of
-  /// requests aborted.
+  /// Aborts the requests of this requester in flight (or waiting to be
+  /// retried): each completes with an error response of status `0`, not
+  /// retried. Returns the number of requests aborted.
   ///
   /// Only the browser requester aborts requests (`XMLHttpRequest.abort`):
   /// the others return `0`.
@@ -2685,7 +2685,9 @@ class HttpClient {
   /// A request that times out completes with an error [HttpResponse] of
   /// status `0`, whose [HttpResponse.error] is an [HttpError] with
   /// [HttpError.isTimeout]. It's handled as any other network error (the
-  /// browser client retries a safe method).
+  /// browser client retries a safe method; the authorization provider is
+  /// not asked again). A timed out request is stopped: nothing of its
+  /// response is processed after the timeout.
   ///
   /// See [effectiveRequestTimeout].
   Duration? requestTimeout;

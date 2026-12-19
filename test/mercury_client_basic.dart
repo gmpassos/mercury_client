@@ -1324,6 +1324,83 @@ void doBasicTests(TestServerChannel testServerChannel) {
       expect((response.error as HttpError).isTimeout, isTrue);
       expect(HttpClient.pendingRequests, equals(0));
     });
+
+    test(
+      'requestTimeout: a body still arriving is not processed after it',
+      () async {
+        var responsesProcessed = 0;
+
+        var client = newClient()
+          ..requestTimeout = Duration(milliseconds: 300)
+          // The `slow-body` response has a token in `X-Access-Token`.
+          ..autoChangeAuthorizationToBearerToken('X-Access-Token')
+          ..responseProcessor = (client, request, response) =>
+              responsesProcessed++;
+
+        var timedOut = false;
+        var progressAfterTimeout = 0;
+
+        // A `POST`: not retried after the timeout. The headers and a first
+        // part of the body arrive at once, the rest after 800 ms.
+        var response = await client.post(
+          'slow-body',
+          parameters: {'ms': '800'},
+          progressListener: (request, loaded, total, ratio, upload) {
+            if (timedOut && !upload) progressAfterTimeout++;
+          },
+        );
+        timedOut = true;
+
+        expect(response.status, equals(0));
+        expect((response.error as HttpError).isTimeout, isTrue);
+        expect(HttpClient.pendingRequests, equals(0));
+
+        // After the end of the body: the timed out request was stopped,
+        // nothing of its response was processed.
+        await Future.delayed(Duration(milliseconds: 1000));
+
+        expect(progressAfterTimeout, equals(0));
+        expect(responsesProcessed, equals(0));
+        expect(client.authorization, isNull);
+      },
+    );
+
+    test(
+      'requestTimeout: a connection never established',
+      () async {
+        // Not routable: the connection is never established (no answer).
+        var client = HttpClient('http://10.255.255.1:9/')
+          ..requestTimeout = Duration(milliseconds: 300);
+
+        var init = DateTime.now();
+
+        HttpResponse response;
+        try {
+          response = await client.post('foo', body: 'x');
+        } catch (e) {
+          // A network refusing it at once (no route): no timeout to test.
+          // (A `SocketException`: `dart:io` can't be imported here.)
+          var elapsed = DateTime.now().difference(init);
+          if (elapsed.inMilliseconds < 300) {
+            markTestSkipped('10.255.255.1 refused at once: $e');
+            return;
+          }
+          rethrow;
+        }
+
+        var elapsed = DateTime.now().difference(init);
+
+        // The timeout response, not the connection timeout error (a
+        // `SocketException`) of `dart:io`.
+        expect(response.status, equals(0));
+        expect(response.error, isA<HttpError>());
+        expect((response.error as HttpError).isTimeout, isTrue);
+        expect(elapsed.inMilliseconds, lessThan(2000));
+        expect(HttpClient.pendingRequests, equals(0));
+      },
+      // A browser can't tell a timeout of the connection from the request's.
+      testOn: 'vm',
+    );
   });
 }
 

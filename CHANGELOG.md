@@ -13,21 +13,28 @@
 - `HttpClient.requestTimeout` (default `null`: no limit): a request attempt
   that times out completes with an error response of status `0`, with an
   `HttpError` whose `isTimeout` is `true`. Handled as a network error (the
-  browser client retries a safe method). Kept by `withBaseURL`.
+  browser client retries a safe method, without asking the authorization
+  provider again: a `POST` is never resent). Kept by `withBaseURL`.
   - `HttpClient.defaultRequestTimeout` (static): for the clients without a
     `requestTimeout` (`Duration.zero`: no limit). `effectiveRequestTimeout`:
     the one applied.
   - Browser: `XMLHttpRequest.timeout`.
-  - VM: the connection timeout and a timeout of the response.
+  - VM: the connection timeout (also a timeout response, not a
+    `SocketException`) and a timeout of the response. A timed out request
+    is stopped (its connection closed, also while its body is arriving): no
+    `progressListener` call, `responseProcessor` or token of
+    `autoChangeAuthorizationToBearerToken` after the timeout.
 - `HttpClientRequester.abortPendingRequests`: aborts the requests in flight
-  (browser: `XMLHttpRequest.abort`; a status `0` error response, not
-  retried). The other requesters don't abort (return `0`).
+  or waiting to be retried (browser: `XMLHttpRequest.abort`; a status `0`
+  error response, not retried). The other requesters don't abort (return
+  `0`).
 - Fixes:
   - Browser: an aborted or timed out request never completed (only the
     `load` and `error` events were listened). Its `Future` now completes, at
     most once.
 - Tests:
-  - Test server: a `slow` route (`?ms=n`), answered concurrently.
+  - Test server: a `slow` route (`?ms=n`), answered concurrently, and a
+    `slow-body` route (the body's end after `?ms=n`).
 
 ## 2.4.1
 

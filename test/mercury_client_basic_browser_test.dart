@@ -215,6 +215,67 @@ void main() {
       expect(client.clientRequester.abortPendingRequests(), equals(0));
     });
 
+    test('abort: a request waiting to be retried is not retried', () async {
+      // Port 1: refused by the browser (an unsafe port), a status `0` at
+      // once: a `GET` retried after 200, 400 and 600 ms.
+      var client = HttpClient('http://localhost:1/');
+
+      var init = DateTime.now();
+      var request = client.get('foo');
+
+      // In the first backoff (200 ms): no `XMLHttpRequest` in flight.
+      await Future.delayed(Duration(milliseconds: 100));
+      expect(client.clientRequester.abortPendingRequests(), equals(1));
+
+      var response = await request;
+      var elapsed = DateTime.now().difference(init);
+
+      expect(response.status, equals(0));
+      expect(response.error, isA<HttpError>());
+      expect((response.error as HttpError).isTimeout, isFalse);
+      // Not retried (the 3 retries: over 1200 ms).
+      expect(elapsed.inMilliseconds, lessThan(1000));
+      expect(HttpClient.pendingRequests, equals(0));
+      expect(client.clientRequester.abortPendingRequests(), equals(0));
+    });
+
+    test(
+      'requestTimeout with an authorization provider: a POST not resent',
+      () async {
+        await testServerChannel.waitOpen();
+
+        var lastErrorsStatus = <int?>[];
+
+        var client =
+            HttpClient('http://localhost:${testServerChannel.serverPort}/tests')
+              ..requestTimeout = Duration(milliseconds: 200)
+              ..authorization = Authorization.fromProvider((
+                client,
+                lastError,
+              ) async {
+                lastErrorsStatus.add(lastError?.status);
+                return BearerCredential('token-${lastErrorsStatus.length}');
+              });
+
+        var init = DateTime.now();
+        var response = await client.post(
+          'slow',
+          parameters: {'ms': '3000'},
+          body: 'x',
+        );
+        var elapsed = DateTime.now().difference(init);
+
+        // The timeout (a `0`), not a `401` of the authorization provider:
+        expect(response.status, equals(0));
+        expect((response.error as HttpError).isTimeout, isTrue);
+        // Resolved only for the request: a timeout doesn't ask the provider
+        // again, and the `POST` is not resent.
+        expect(lastErrorsStatus, equals([null]));
+        expect(elapsed.inMilliseconds, lessThan(1000));
+        expect(HttpClient.pendingRequests, equals(0));
+      },
+    );
+
     test('network error (0): only safe methods are retried', () async {
       // Port 1: refused by the browser (an unsafe port), a status `0`.
       var client = HttpClient('http://localhost:1/');

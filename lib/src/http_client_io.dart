@@ -63,17 +63,25 @@ class HttpClientRequesterIO extends HttpClientRequester {
 
     var requestTimeout = client.effectiveRequestTimeout;
 
-    // Also bounds the connection (otherwise the OS's connect timeout): set
-    // per request, since this requester can be shared by clients (see
-    // `HttpClient.withBaseURL`).
+    // Also bounds the connection (otherwise the OS's connect timeout, and a
+    // connection attempt left running after the timeout): set per request,
+    // since this requester can be shared by clients (see
+    // `HttpClient.withBaseURL`). It races the `timeout` below: a connect
+    // timing out first throws a `SocketException`, converted below.
     _ioClient.connectionTimeout = requestTimeout;
 
-    if (requestTimeout == null) {
-      return _doHttpRequestImpl(client, request, uri, progressListener, log);
-    }
+    var attempt = _IORequestAttempt();
 
-    // The request being sent, to abort it on a timeout.
-    io.HttpClientRequest? sentRequest;
+    if (requestTimeout == null) {
+      return _doHttpRequestImpl(
+        client,
+        request,
+        uri,
+        progressListener,
+        log,
+        attempt,
+      );
+    }
 
     try {
       return await _doHttpRequestImpl(
@@ -82,49 +90,100 @@ class HttpClientRequesterIO extends HttpClientRequester {
         uri,
         progressListener,
         log,
-        onRequestOpen: (req) => sentRequest = req,
+        attempt,
       ).timeout(requestTimeout);
     } on TimeoutException catch (timeoutError) {
-      sentRequest?.abort(timeoutError);
-
-      if (log) {
-        logError('REQUEST: $request > timeout: $requestTimeout', timeoutError);
-      }
-
-      // As in the browser: an error response of status `0`.
-      var message = '$timeoutError';
-      return HttpResponse(
-        request.method,
-        request.url,
-        request.requestURL,
-        0,
-        HttpBody.from(message),
-        error: HttpError(
-          request.url,
-          request.requestURL,
-          0,
-          message,
-          timeoutError,
-        ),
-        jsonDecoder: client.jsonDecoder,
+      // Stops the attempt still running (`timeout` doesn't): its connection
+      // is closed, and its response (if any) is never processed.
+      attempt.abort(timeoutError);
+      return _timeoutResponse(
+        client,
+        request,
+        requestTimeout,
+        timeoutError,
+        log,
       );
+    } on io.SocketException catch (error) {
+      // The `connectionTimeout` (the same duration) fired before the
+      // `timeout` above: the same timeout, not a connection error.
+      if (attempt.isConnecting && _isConnectionTimeout(error)) {
+        var timeoutError = TimeoutException(
+          'Connection timeout: ${error.message}',
+          requestTimeout,
+        );
+        attempt.abort(timeoutError);
+        return _timeoutResponse(
+          client,
+          request,
+          requestTimeout,
+          timeoutError,
+          log,
+        );
+      }
+      rethrow;
     }
   }
 
+  /// Whether [error] is the one thrown by `dart:io`'s [io.HttpClient] when
+  /// its `connectionTimeout` expires (a `SocketException` with no OS error,
+  /// unlike a refused or unreachable connection).
+  static bool _isConnectionTimeout(io.SocketException error) =>
+      error.osError == null &&
+      error.message.startsWith('HTTP connection timed out');
+
+  /// The response of a request that timed out ([HttpClient.requestTimeout]),
+  /// as in the browser: an error response of status `0`, with an
+  /// [HttpError.isTimeout].
+  HttpResponse _timeoutResponse(
+    HttpClient client,
+    HttpRequest request,
+    Duration requestTimeout,
+    TimeoutException timeoutError,
+    bool log,
+  ) {
+    if (log) {
+      logError('REQUEST: $request > timeout: $requestTimeout', timeoutError);
+    }
+
+    var message = '$timeoutError';
+    return HttpResponse(
+      request.method,
+      request.url,
+      request.requestURL,
+      0,
+      HttpBody.from(message),
+      error: HttpError(
+        request.url,
+        request.requestURL,
+        0,
+        message,
+        timeoutError,
+      ),
+      jsonDecoder: client.jsonDecoder,
+    );
+  }
+
   /// Sends [request] and reads its response, for [doHttpRequest] (which
-  /// bounds it with the [HttpClient.requestTimeout]). [onRequestOpen] gets
-  /// the request opened, before it's sent.
+  /// bounds it with the [HttpClient.requestTimeout]). The [attempt] gets the
+  /// request and the response, to stop them on a timeout.
   Future<HttpResponse> _doHttpRequestImpl(
     HttpClient client,
     HttpRequest request,
     Uri uri,
     ProgressListener? progressListener,
-    bool log, {
-    void Function(io.HttpClientRequest req)? onRequestOpen,
-  }) async {
+    bool log,
+    _IORequestAttempt attempt,
+  ) async {
     var req = await _request(client, request, uri);
-    onRequestOpen?.call(req);
+    attempt.request = req;
+    // Timed out while connecting: the request opened late is not sent.
+    if (attempt.isAborted) {
+      req.abort(attempt.abortError);
+      throw attempt.abortError!;
+    }
+
     var response = await req.close();
+    attempt.setResponse(response);
 
     return _processResponse(
       client,
@@ -133,6 +192,7 @@ class HttpClientRequesterIO extends HttpClientRequester {
       response,
       progressListener,
       log,
+      attempt,
     );
   }
 
@@ -143,17 +203,32 @@ class HttpClientRequesterIO extends HttpClientRequester {
     io.HttpClientResponse response,
     ProgressListener? progressListener,
     bool log,
+    _IORequestAttempt attempt,
   ) async {
     var contentType = response.headers.contentType;
+
+    // Not called anymore after a timeout (the caller already got it).
+    if (progressListener != null) {
+      var listener = progressListener;
+      progressListener = (request, loaded, total, ratio, upload) {
+        if (!attempt.isAborted) listener(request, loaded, total, ratio, upload);
+      };
+    }
 
     var body = await _decodeBody(
       request,
       response,
       contentType,
       progressListener,
+      attempt,
     );
 
     var responseHeaders = await _decodeHeaders(response);
+
+    // Timed out after the body was read: the caller already got the timeout,
+    // so none of the side effects below (`client.authorization`,
+    // `responseProcessor`).
+    if (attempt.isAborted) throw attempt.abortError!;
 
     var redirects = response.redirects.map((e) => e.location).toList();
 
@@ -204,6 +279,7 @@ class HttpClientRequesterIO extends HttpClientRequester {
     io.HttpClientResponse response,
     io.ContentType? contentType,
     ProgressListener? progressListener,
+    _IORequestAttempt attempt,
   ) async {
     var mimeType = contentType != null
         ? MimeType.parse(contentType.toString())
@@ -218,6 +294,7 @@ class HttpClientRequesterIO extends HttpClientRequester {
         response,
         mimeType,
         progressListener,
+        attempt,
       );
 
       if (statusCode == 204 || (irrelevantContent && s.isEmpty)) {
@@ -231,6 +308,7 @@ class HttpClientRequesterIO extends HttpClientRequester {
       request,
       response,
       progressListener,
+      attempt,
     );
 
     if (statusCode == 204 || (irrelevantContent && bytes.isEmpty)) {
@@ -246,29 +324,16 @@ class HttpClientRequesterIO extends HttpClientRequester {
     HttpRequest request,
     io.HttpClientResponse response,
     ProgressListener? progressListener,
+    _IORequestAttempt attempt,
   ) async {
     var bytes = BytesBuilder(copy: false);
 
-    if (progressListener != null) {
-      var contentLength = response.contentLength;
-      var total = contentLength >= 0 ? contentLength : null;
+    var onProgress = _bodyProgress(request, response, progressListener);
 
-      await for (var chunk in response) {
-        bytes.add(chunk);
-        try {
-          var loaded = bytes.length;
-          var ratio = total != null && total > 0 ? loaded / total : null;
-          progressListener(request, loaded, total, ratio, false);
-        } catch (ex, st) {
-          print(ex);
-          print(st);
-        }
-      }
-    } else {
-      await for (var chunk in response) {
-        bytes.add(chunk);
-      }
-    }
+    await attempt.readBody(response, (chunk) {
+      bytes.add(chunk);
+      onProgress?.call(chunk.length);
+    });
 
     return bytes.takeBytes();
   }
@@ -280,30 +345,52 @@ class HttpClientRequesterIO extends HttpClientRequester {
     io.HttpClientResponse response,
     MimeType mimeType,
     ProgressListener? progressListener,
-  ) {
+    _IORequestAttempt attempt,
+  ) async {
     var decoder = contentTypeToDecoder(mimeType);
 
-    Stream<List<int>> stream = response;
+    var text = StringBuffer();
+    var decoderSink = decoder.startChunkedConversion(
+      StringConversionSink.fromStringSink(text),
+    );
 
-    if (progressListener != null) {
-      var contentLength = response.contentLength;
-      var total = contentLength >= 0 ? contentLength : null;
-      var loaded = 0;
+    var onProgress = _bodyProgress(request, response, progressListener);
 
-      stream = response.map((chunk) {
-        loaded += chunk.length;
-        try {
-          var ratio = total != null && total > 0 ? loaded / total : null;
-          progressListener(request, loaded, total, ratio, false);
-        } catch (ex, st) {
-          print(ex);
-          print(st);
-        }
-        return chunk;
-      });
-    }
+    await attempt.readBody(response, (chunk) {
+      decoderSink.add(chunk);
+      onProgress?.call(chunk.length);
+    });
 
-    return decoder.bind(stream).join();
+    decoderSink.close();
+    return text.toString();
+  }
+
+  /// A callback for each body chunk read (its length) calling
+  /// [progressListener] with the bytes loaded so far and the
+  /// `Content-Length` (`null` if unknown). `null` without a
+  /// [progressListener]. Used by [_decodeBodyAsBytes] and
+  /// [_decodeBodyAsString].
+  static void Function(int chunkLength)? _bodyProgress(
+    HttpRequest request,
+    io.HttpClientResponse response,
+    ProgressListener? progressListener,
+  ) {
+    if (progressListener == null) return null;
+
+    var contentLength = response.contentLength;
+    var total = contentLength >= 0 ? contentLength : null;
+    var loaded = 0;
+
+    return (chunkLength) {
+      loaded += chunkLength;
+      try {
+        var ratio = total != null && total > 0 ? loaded / total : null;
+        progressListener(request, loaded, total, ratio, false);
+      } catch (ex, st) {
+        print(ex);
+        print(st);
+      }
+    };
   }
 
   Future<Map<String, String>> _decodeHeaders(io.HttpClientResponse r) async {
@@ -464,6 +551,121 @@ class HttpClientRequesterIO extends HttpClientRequester {
           req.headers.add(header, val, preserveHeaderCase: true);
         }
       }
+    }
+  }
+}
+
+/// One [HttpClientRequesterIO.doHttpRequest] call: its request and response,
+/// to stop it when it times out ([abort]).
+///
+/// A `Future.timeout` only stops waiting: without [abort] the request would
+/// keep running, reading its body (calling the `progressListener`) and then
+/// processing its response (`client.authorization`, `responseProcessor`)
+/// after the caller already got the timeout.
+class _IORequestAttempt {
+  /// The request opened (`null` while connecting).
+  io.HttpClientRequest? request;
+
+  /// The response received (`null` until its headers are received).
+  io.HttpClientResponse? _response;
+
+  /// The subscription reading the [_response] body ([readBody]), to cancel
+  /// it on [abort]: that closes its connection.
+  StreamSubscription<List<int>>? _bodySubscription;
+
+  /// Completes when the body read by [readBody] is done, with an error on
+  /// [abort] (the reading stops, it doesn't wait for a body never read).
+  Completer<void>? _bodyCompleter;
+
+  /// The error of [abort] (`null` if not aborted).
+  Object? abortError;
+
+  bool get isAborted => abortError != null;
+
+  /// Still connecting: no [request] opened yet.
+  bool get isConnecting => request == null;
+
+  void setResponse(io.HttpClientResponse response) {
+    _response = response;
+    // Aborted while the response headers were received: closes its
+    // connection (a body never read would keep it open).
+    if (isAborted) _discardBody(response);
+  }
+
+  /// Reads the [response] body, calling [onChunk] for each chunk. Stopped
+  /// (completes with the [abortError]) on [abort].
+  Future<void> readBody(
+    io.HttpClientResponse response,
+    void Function(List<int> chunk) onChunk,
+  ) {
+    var abortError = this.abortError;
+    if (abortError != null) return Future.error(abortError);
+
+    var completer = _bodyCompleter = Completer<void>();
+
+    late final StreamSubscription<List<int>> subscription;
+
+    void fail(Object error, [StackTrace? stackTrace]) {
+      if (completer.isCompleted) return;
+      completer.completeError(error, stackTrace);
+    }
+
+    subscription = response.listen(
+      (chunk) {
+        try {
+          onChunk(chunk);
+        } catch (e, s) {
+          // E.g. a malformed text: an error of the body (as an error of the
+          // stream would be), not an uncaught one.
+          subscription.cancel();
+          fail(e, s);
+        }
+      },
+      onError: fail,
+      onDone: () {
+        if (!completer.isCompleted) completer.complete();
+      },
+      cancelOnError: true,
+    );
+    _bodySubscription = subscription;
+
+    return completer.future;
+  }
+
+  /// Stops this attempt: aborts the [request] not answered yet, or closes
+  /// the connection of the [_response] (cancelling the reading of its body).
+  void abort(Object error) {
+    if (isAborted) return;
+    abortError = error;
+
+    var response = _response;
+    if (response == null) {
+      // (Still connecting: the request opened later is aborted by
+      // `_doHttpRequestImpl`.)
+      request?.abort(error);
+      return;
+    }
+
+    var bodySubscription = _bodySubscription;
+    if (bodySubscription != null) {
+      // Cancelling a body not fully read closes its connection.
+      bodySubscription.cancel();
+      var bodyCompleter = _bodyCompleter;
+      if (bodyCompleter != null && !bodyCompleter.isCompleted) {
+        bodyCompleter.completeError(error);
+      }
+    } else {
+      _discardBody(response);
+    }
+  }
+
+  /// Closes the connection of a [response] whose body is not read: a
+  /// cancelled subscription (a body not fully read) destroys it.
+  static void _discardBody(io.HttpClientResponse response) {
+    try {
+      response.listen(null).cancel();
+    } catch (_) {
+      // Already listened: nothing to discard.
     }
   }
 }
